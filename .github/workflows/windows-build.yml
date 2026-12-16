@@ -1,0 +1,42 @@
+# Builds the Windows x64 package on GitHub-hosted runners.
+#  - Manual: Actions tab -> "Windows build" -> Run workflow (zip is attached as an artifact).
+#  - Tag push (v*): also publishes the zip on a GitHub Release.
+# Not run on every push/PR: the fat-LTO build of Bevy takes a while.
+name: Windows build
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write # needed only for the release step on tags
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-targets: true
+
+      - name: Test, build and package
+        shell: pwsh
+        run: ./scripts/build-windows.ps1
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AetherFoundry-windows-x64
+          path: dist/*.zip
+          if-no-files-found: error
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.zip
