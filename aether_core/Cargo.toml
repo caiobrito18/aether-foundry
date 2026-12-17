@@ -1,7 +1,0 @@
-[package]
-name = "aether_core"
-version = "0.1.0"
-edition = "2024"
-description = "Engine-agnostic deterministic simulation core: forces, materials, chassis grids, frames."
-
-[dependencies]

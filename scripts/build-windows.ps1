@@ -74,8 +74,8 @@ if (-not $SkipTests) {
             # linked, unsigned test executables. That's not a test failure; run
             # what we can and say clearly what was skipped.
             Write-Warning "A test executable was blocked from running ('Access denied', os error 5), most likely by antivirus/endpoint security."
-            Write-Warning "Running the core rule tests only. Game-crate tests were NOT run; whitelist target\ in your AV to run them."
-            Invoke-Native cargo @("test", "-p", "aether_core", "--locked")
+            Write-Warning "Running the core rule tests (--lib) only. Binary tests were NOT run; whitelist target\ in your AV to run them."
+            Invoke-Native cargo @("test", "--lib", "--locked")
         } else {
             throw "Tests failed (exit code $code)"
         }

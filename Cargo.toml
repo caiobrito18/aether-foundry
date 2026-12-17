@@ -1,27 +1,44 @@
-[workspace]
-members = [".", "aether_core"]
-
 [package]
 name = "aether-foundry"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
-description = "Aether-Foundry - top-down magitech survival-automation ARPG"
+description = "Aether-Foundry - top-down magitech survival-automation ARPG (MVP vertical slice)"
 build = "build.rs"
 
+[lib]
+name = "aether_foundry"
+path = "src/lib.rs"
+
+[[bin]]
+name = "aether-foundry"
+path = "src/main.rs"
+
 [dependencies]
-aether_core = { path = "aether_core" }
-bevy = "0.20.1"
+# Minimal 2D feature set. Beyond the spec's list:
+#  - bevy_ui_render: without it bevy_ui lays out nodes but draws nothing.
+#  - tonemapping_luts + zstd_rust: LUT (and its decompressor) for the default
+#    2D tonemapper used with bloom.
+bevy = { version = "0.20.1", default-features = false, features = [
+    "2d",
+    "bevy_ui",
+    "bevy_ui_render",
+    "bevy_picking",
+    "bevy_text",
+    "bevy_state",
+    "multi_threaded",
+    "tonemapping_luts",
+    "zstd_rust", # decompressor the tonemapping LUT needs
+] }
 avian2d = "0.8.0"
 
-# Same winit Bevy uses (Cargo unifies to one copy); needed only to load the
-# window/taskbar icon from the exe's embedded resource.
+# Same winit Bevy uses (Cargo unifies to one copy); loads the window/taskbar
+# icon from the exe's embedded resource on Windows.
 [target.'cfg(windows)'.dependencies]
 winit = { version = "0.30", default-features = false }
 
 [build-dependencies]
 winresource = "0.1"
 
-# Fast iteration: optimize dependencies, keep our crates debuggable.
 [profile.dev]
 opt-level = 1
 
@@ -32,7 +49,6 @@ opt-level = 3
 opt-level = 3
 
 # Shippable build: `cargo build --profile dist` (or scripts/build-windows.ps1).
-# Slow to compile; small, fast binary with no debug symbols.
 [profile.dist]
 inherits = "release"
 lto = "fat"

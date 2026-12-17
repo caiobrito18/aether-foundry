@@ -36,7 +36,9 @@ mod windows {
         }
         let Ok(entity) = primary.single() else { return };
         WINIT_WINDOWS.with_borrow(|windows| {
-            let Some(window) = windows.get_window(entity) else { return };
+            let Some(window) = windows.get_window(entity) else {
+                return;
+            };
             match Icon::from_resource(ICON_RESOURCE, None) {
                 Ok(icon) => window.set_window_icon(Some(icon)),
                 // Dev builds without rc.exe have no embedded icon; that's fine.
