@@ -6,6 +6,7 @@
 //! * `combat` - tools, compile-on-edit, the shared `FireTool` pipeline, hits, detonation
 //! * `ui`     - the live (non-pausing) grid workbench and telemetry HUD
 //! * `fx`     - procedural visuals and feedback
+//! * `view`   - isometric 2.5D projection (F1 toggles top-down)
 //!
 //! Schedules: physics, AI, extractors and timers run in `FixedUpdate`; input,
 //! compile, firing, UI and visual feedback run in `Update`.
@@ -20,6 +21,7 @@ mod fx;
 mod platform;
 mod smoke;
 mod ui;
+mod view;
 mod world;
 
 use avian2d::prelude::*;
@@ -96,6 +98,7 @@ fn main() -> AppExit {
             fx::FxPlugin,
             smoke::SmokePlugin,
             platform::PlatformPlugin,
+            view::ViewPlugin,
         ))
         .run()
 }

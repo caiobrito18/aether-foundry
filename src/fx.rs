@@ -10,6 +10,7 @@ use bevy::post_process::bloom::Bloom;
 use bevy::prelude::*;
 
 use crate::combat::{AutomatedExtractor, Projectile};
+use crate::view::{Occluder, Pulse, ViewBasis, VisualRoot};
 use crate::world::golem::{GOLEM_RADIUS_M, Golem, GolemState};
 use crate::world::pickups::ModulePickup;
 use crate::world::player::{PLAYER_RADIUS_M, Player};
@@ -84,12 +85,17 @@ fn hdr(c: Color, k: f32) -> Color {
 #[derive(Component)]
 pub struct Floater {
     life: f32,
+    /// Spawn point on the ground; the text rises along screen-up from here.
+    base: Option<Vec2>,
 }
 
 impl Floater {
     pub fn bundle(pos: Vec2, text: String, color: Color) -> impl Bundle {
         (
-            Floater { life: 1.2 },
+            Floater {
+                life: 1.2,
+                base: None,
+            },
             Text2d::new(text),
             TextFont {
                 font_size: FontSize::Px(14.0),
@@ -97,7 +103,7 @@ impl Floater {
             },
             TextColor(color),
             bevy::sprite::Text2dShadow::default(),
-            Transform::from_translation((pos + Vec2::Y * m(1.5)).extend(40.0)),
+            Transform::from_translation(pos.extend(40.0)),
         )
     }
 }
@@ -147,13 +153,6 @@ struct Art {
     meshes: [Handle<Mesh>; 7],
 }
 
-/// Container for an entity's visuals; pulsed on hit without touching colliders.
-#[derive(Component)]
-struct VisualRoot;
-
-#[derive(Component)]
-struct Pulse(f32);
-
 #[derive(Component)]
 struct Particle {
     vel: Vec2,
@@ -200,6 +199,10 @@ struct Spin(f32);
 
 const MAX_PARTICLES: usize = 1500;
 
+/// Camera translation follow; the view module applies rotation/squash after it.
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub struct CameraFollow;
+
 pub struct FxPlugin;
 
 impl Plugin for FxPlugin {
@@ -227,7 +230,6 @@ impl Plugin for FxPlugin {
                         particles,
                         fades,
                         shockwaves,
-                        pulses,
                         spins,
                         floaters,
                         barrel,
@@ -240,7 +242,9 @@ impl Plugin for FxPlugin {
             )
             .add_systems(
                 PostUpdate,
-                camera_follow.before(TransformSystems::Propagate),
+                camera_follow
+                    .in_set(CameraFollow)
+                    .before(TransformSystems::Propagate),
             );
     }
 }
@@ -350,7 +354,11 @@ fn ground(
     ));
 }
 
-/// Visual root + soft shadow under `e`.
+/// Upright visual root + flat ground shadow under `e`.
+///
+/// Children of the root are authored in billboard space: x right, y up (px),
+/// the entity's foot at the origin. z offsets stay tiny (0.001 steps) so that
+/// depth sorting between different entities wins over intra-entity layering.
 fn root(
     commands: &mut Commands,
     art: &Art,
@@ -367,8 +375,8 @@ fn root(
             art,
             mats,
             Shape::Circle,
-            Color::srgba(0.0, 0.0, 0.0, 0.35),
-            Vec2::new(m(0.4), m(-0.6)),
+            Color::srgba(0.0, 0.0, 0.0, 0.38),
+            Vec2::ZERO,
             shadow,
             0.2 - parent_z,
             0.0,
@@ -392,116 +400,158 @@ fn decorate_nodes(
         let h = hash(p);
         let rot = h * std::f32::consts::TAU;
         let r = m(node_radius_m(node.kind));
-        let v = root(
-            &mut commands,
-            &art,
-            &mut mats,
-            e,
-            tf.translation.z,
-            Vec2::new(r * 1.1, r * 0.7),
-        );
-        let mats = &mut *mats;
-        commands.entity(v).with_children(|c| match node.kind {
+        match node.kind {
             NodeKind::LooseBranch => {
-                c.spawn(shape(
+                let v = root(
+                    &mut commands,
                     &art,
-                    mats,
-                    Shape::Square,
-                    Color::srgb(0.45, 0.3, 0.16),
-                    Vec2::ZERO,
-                    Vec2::new(r * 1.8, r * 0.35),
-                    0.01,
-                    rot,
-                ));
-                c.spawn(shape(
-                    &art,
-                    mats,
-                    Shape::Square,
-                    Color::srgb(0.55, 0.38, 0.2),
-                    Vec2::new(r * 0.3, r * 0.2),
-                    Vec2::new(r * 0.9, r * 0.25),
-                    0.02,
-                    rot + 0.7,
-                ));
-            }
-            NodeKind::TimberTree => {
-                c.spawn(shape(
-                    &art,
-                    mats,
-                    Shape::Circle,
-                    Color::srgb(0.3, 0.2, 0.1),
-                    Vec2::ZERO,
-                    Vec2::splat(r * 0.35),
-                    0.01,
-                    0.0,
-                ));
-                c.spawn(shape(
-                    &art,
-                    mats,
-                    Shape::Hept,
-                    Color::srgb(0.10, 0.30, 0.13),
-                    Vec2::new(0.0, r * 0.2),
-                    Vec2::splat(r * 1.2),
-                    0.02,
-                    rot,
-                ));
-                c.spawn(shape(
-                    &art,
-                    mats,
-                    Shape::Hept,
-                    Color::srgb(0.15, 0.42, 0.18),
-                    Vec2::new(-r * 0.15, r * 0.35),
-                    Vec2::splat(r * 0.85),
-                    0.03,
-                    rot + 0.5,
-                ));
-                c.spawn(shape(
-                    &art,
-                    mats,
-                    Shape::Circle,
-                    Color::srgb(0.25, 0.55, 0.24),
-                    Vec2::new(-r * 0.3, r * 0.5),
-                    Vec2::splat(r * 0.4),
-                    0.04,
-                    0.0,
-                ));
-            }
-            NodeKind::IronVein => {
-                c.spawn(shape(
-                    &art,
-                    mats,
-                    Shape::Hex,
-                    Color::srgb(0.28, 0.23, 0.21),
-                    Vec2::ZERO,
-                    Vec2::splat(r),
-                    0.01,
-                    rot,
-                ));
-                c.spawn(shape(
-                    &art,
-                    mats,
-                    Shape::Hex,
-                    Color::srgb(0.40, 0.38, 0.38),
-                    Vec2::new(-r * 0.12, r * 0.18),
-                    Vec2::splat(r * 0.6),
-                    0.015,
-                    rot,
-                ));
-                for k in 0..5 {
-                    let a = rot + k as f32 * 1.3;
+                    &mut mats,
+                    e,
+                    tf.translation.z,
+                    Vec2::new(r * 0.9, r * 0.5),
+                );
+                let mats = &mut *mats;
+                commands.entity(v).with_children(|c| {
                     c.spawn(shape(
                         &art,
                         mats,
-                        Shape::Diamond,
-                        Color::srgb(1.4, 0.6, 0.25),
-                        Vec2::from_angle(a) * r * 0.5,
-                        Vec2::splat(r * 0.18),
-                        0.02,
-                        a,
+                        Shape::Square,
+                        Color::srgb(0.42, 0.28, 0.15),
+                        Vec2::new(0.0, m(0.12)),
+                        Vec2::new(m(1.3), m(0.17)),
+                        0.001,
+                        h * 0.4 - 0.2,
                     ));
-                }
+                    c.spawn(shape(
+                        &art,
+                        mats,
+                        Shape::Square,
+                        Color::srgb(0.56, 0.39, 0.21),
+                        Vec2::new(m(0.3), m(0.26)),
+                        Vec2::new(m(0.55), m(0.11)),
+                        0.002,
+                        0.6,
+                    ));
+                });
             }
-        });
+            NodeKind::TimberTree => {
+                let v = root(
+                    &mut commands,
+                    &art,
+                    &mut mats,
+                    e,
+                    tf.translation.z,
+                    Vec2::new(r * 1.25, r * 1.05),
+                );
+                let mats = &mut *mats;
+                commands.entity(v).with_children(|c| {
+                    c.spawn(shape(
+                        &art,
+                        mats,
+                        Shape::Square,
+                        Color::srgb(0.24, 0.16, 0.08),
+                        Vec2::new(0.0, m(1.1)),
+                        Vec2::new(m(0.55), m(2.2)),
+                        0.001,
+                        0.0,
+                    ));
+                    c.spawn(shape(
+                        &art,
+                        mats,
+                        Shape::Square,
+                        Color::srgb(0.36, 0.24, 0.12),
+                        Vec2::new(-m(0.1), m(1.1)),
+                        Vec2::new(m(0.16), m(2.1)),
+                        0.0015,
+                        0.0,
+                    ));
+                    let canopy = [
+                        ((0.0, 2.9), 1.6, Color::srgb(0.09, 0.27, 0.12), 0.002),
+                        ((0.5, 3.0), 0.85, Color::srgb(0.11, 0.33, 0.15), 0.0025),
+                        ((-0.3, 3.3), 1.15, Color::srgb(0.14, 0.41, 0.17), 0.003),
+                        ((-0.55, 3.65), 0.5, Color::srgb(0.27, 0.57, 0.26), 0.0035),
+                    ];
+                    for ((x, y), size, color, z) in canopy {
+                        c.spawn((
+                            shape(
+                                &art,
+                                mats,
+                                Shape::Hept,
+                                color,
+                                Vec2::new(m(x), m(y)),
+                                Vec2::splat(m(size)),
+                                z,
+                                rot + x,
+                            ),
+                            Occluder {
+                                owner: e,
+                                alpha: 1.0,
+                            },
+                        ));
+                    }
+                });
+            }
+            NodeKind::IronVein => {
+                let v = root(
+                    &mut commands,
+                    &art,
+                    &mut mats,
+                    e,
+                    tf.translation.z,
+                    Vec2::new(r * 1.2, r * 0.95),
+                );
+                let mats = &mut *mats;
+                commands.entity(v).with_children(|c| {
+                    c.spawn(shape(
+                        &art,
+                        mats,
+                        Shape::Hex,
+                        Color::srgb(0.20, 0.17, 0.16),
+                        Vec2::new(0.0, m(0.75)),
+                        Vec2::new(r, r * 0.72),
+                        0.001,
+                        0.0,
+                    ));
+                    c.spawn(shape(
+                        &art,
+                        mats,
+                        Shape::Hex,
+                        Color::srgb(0.33, 0.30, 0.29),
+                        Vec2::new(0.0, m(0.98)),
+                        Vec2::new(r * 0.8, r * 0.52),
+                        0.0015,
+                        0.0,
+                    ));
+                    c.spawn(shape(
+                        &art,
+                        mats,
+                        Shape::Hex,
+                        Color::srgb(0.47, 0.44, 0.43),
+                        Vec2::new(-m(0.25), m(1.25)),
+                        Vec2::new(r * 0.42, r * 0.28),
+                        0.002,
+                        0.0,
+                    ));
+                    for k in 0..6 {
+                        let hk = hash(p + Vec2::splat(k as f32 * 7.3));
+                        let at = Vec2::new(
+                            m(-1.15 + 2.3 * hk),
+                            m(0.45 + 0.9 * hash(p - Vec2::splat(k as f32 * 3.1))),
+                        );
+                        c.spawn(shape(
+                            &art,
+                            mats,
+                            Shape::Diamond,
+                            Color::srgb(1.7, 0.7, 0.25),
+                            at,
+                            Vec2::splat(m(0.2)),
+                            0.003,
+                            hk * 3.0,
+                        ));
+                    }
+                });
+            }
+        }
     }
 }
 
@@ -520,7 +570,7 @@ fn decorate_static(
             &mut mats,
             e,
             tf.translation.z,
-            Vec2::new(m(1.4), m(0.9)),
+            Vec2::new(m(1.5), m(1.25)),
         );
         let mats = &mut *mats;
         commands.entity(v).with_children(|c| {
@@ -528,47 +578,54 @@ fn decorate_static(
                 &art,
                 mats,
                 Shape::Hex,
-                Color::srgb(0.22, 0.24, 0.3),
-                Vec2::ZERO,
-                Vec2::splat(m(1.3)),
-                0.01,
+                Color::srgb(0.2, 0.22, 0.28),
+                Vec2::new(0.0, m(0.35)),
+                Vec2::new(m(1.4), m(0.6)),
+                0.001,
                 0.0,
             ));
             c.spawn(shape(
                 &art,
                 mats,
-                Shape::Hex,
-                Color::srgb(0.35, 0.4, 0.5),
-                Vec2::ZERO,
-                Vec2::splat(m(0.9)),
-                0.02,
-                0.52,
+                Shape::Square,
+                Color::srgb(0.3, 0.34, 0.42),
+                Vec2::new(0.0, m(1.75)),
+                Vec2::new(m(0.8), m(2.7)),
+                0.002,
+                0.0,
             ));
-            c.spawn((
-                shape(
-                    &art,
-                    mats,
-                    Shape::Diamond,
-                    Color::srgb(0.6, 2.4, 3.2),
-                    Vec2::ZERO,
-                    Vec2::splat(m(0.55)),
-                    0.03,
-                    0.0,
-                ),
-                Spin(1.2),
+            c.spawn(shape(
+                &art,
+                mats,
+                Shape::Square,
+                Color::srgb(0.5, 1.6, 2.2),
+                Vec2::new(0.0, m(1.75)),
+                Vec2::new(m(0.16), m(2.4)),
+                0.003,
+                0.0,
+            ));
+            c.spawn(shape(
+                &art,
+                mats,
+                Shape::Diamond,
+                Color::srgb(0.6, 2.4, 3.2),
+                Vec2::new(0.0, m(3.75)),
+                Vec2::new(m(0.55), m(0.95)),
+                0.004,
+                0.0,
             ));
         });
     }
     for (e, b, tf) in &boulders {
         let r = m(b.radius_m);
-        let rot = hash(tf.translation.truncate()) * 6.0;
+        let rot = hash(tf.translation.truncate()) * 0.6;
         let v = root(
             &mut commands,
             &art,
             &mut mats,
             e,
             tf.translation.z,
-            Vec2::new(r * 1.1, r * 0.7),
+            Vec2::new(r * 1.15, r * 0.95),
         );
         let mats = &mut *mats;
         commands.entity(v).with_children(|c| {
@@ -576,21 +633,31 @@ fn decorate_static(
                 &art,
                 mats,
                 Shape::Hept,
-                Color::srgb(0.36, 0.36, 0.38),
-                Vec2::ZERO,
-                Vec2::new(r, r * 0.9),
-                0.01,
+                Color::srgb(0.30, 0.30, 0.32),
+                Vec2::new(0.0, r * 0.62),
+                Vec2::new(r, r * 0.82),
+                0.001,
                 rot,
             ));
             c.spawn(shape(
                 &art,
                 mats,
                 Shape::Hept,
-                Color::srgb(0.5, 0.5, 0.52),
-                Vec2::new(-r * 0.2, r * 0.22),
-                Vec2::new(r * 0.5, r * 0.4),
-                0.02,
-                rot + 1.0,
+                Color::srgb(0.42, 0.42, 0.44),
+                Vec2::new(-r * 0.12, r * 0.8),
+                Vec2::new(r * 0.72, r * 0.55),
+                0.0015,
+                rot,
+            ));
+            c.spawn(shape(
+                &art,
+                mats,
+                Shape::Hept,
+                Color::srgb(0.55, 0.55, 0.57),
+                Vec2::new(-r * 0.28, r * 1.0),
+                Vec2::new(r * 0.36, r * 0.26),
+                0.002,
+                rot,
             ));
         });
     }
@@ -608,53 +675,96 @@ fn decorate_golems(
     q: Query<(Entity, &Transform), Added<Golem>>,
 ) {
     for (e, tf) in &q {
-        let r = m(GOLEM_RADIUS_M);
         let v = root(
             &mut commands,
             &art,
             &mut mats,
             e,
             tf.translation.z,
-            Vec2::new(r * 1.1, r * 0.7),
+            Vec2::new(m(2.2), m(1.8)),
         );
         let mats = &mut *mats;
         commands.entity(v).with_children(|c| {
+            let dark = Color::srgb(0.25, 0.21, 0.17);
+            let body = Color::srgb(0.34, 0.29, 0.23);
+            let plate = Color::srgb(0.48, 0.40, 0.30);
+            for sx in [-1.0, 1.0] {
+                c.spawn(shape(
+                    &art,
+                    mats,
+                    Shape::Square,
+                    dark,
+                    Vec2::new(m(0.65 * sx), m(0.65)),
+                    Vec2::new(m(0.62), m(1.3)),
+                    0.001,
+                    0.0,
+                ));
+            }
             c.spawn(shape(
                 &art,
                 mats,
                 Shape::Hex,
-                Color::srgb(0.32, 0.27, 0.22),
-                Vec2::ZERO,
-                Vec2::splat(r),
-                0.01,
+                body,
+                Vec2::new(0.0, m(2.1)),
+                Vec2::splat(m(1.45)),
+                0.002,
                 0.0,
             ));
             c.spawn(shape(
                 &art,
                 mats,
                 Shape::Ring,
-                Color::srgb(0.5, 0.42, 0.3),
-                Vec2::ZERO,
-                Vec2::splat(r * 0.86),
-                0.02,
+                plate,
+                Vec2::new(0.0, m(2.1)),
+                Vec2::splat(m(1.25)),
+                0.0025,
                 0.0,
             ));
-            for k in 0..6 {
-                let a = k as f32 * 1.047 + 0.52;
+            c.spawn(shape(
+                &art,
+                mats,
+                Shape::Hex,
+                plate,
+                Vec2::new(0.0, m(2.1)),
+                Vec2::splat(m(0.6)),
+                0.0026,
+                0.52,
+            ));
+            for sx in [-1.0, 1.0] {
                 c.spawn(shape(
                     &art,
                     mats,
                     Shape::Square,
-                    Color::srgb(0.42, 0.36, 0.28),
-                    Vec2::from_angle(a) * r * 0.6,
-                    Vec2::new(r * 0.32, r * 0.2),
-                    0.03,
-                    a,
+                    Color::srgb(0.40, 0.34, 0.27),
+                    Vec2::new(m(1.6 * sx), m(1.9)),
+                    Vec2::new(m(0.55), m(1.6)),
+                    0.003,
+                    0.0,
+                ));
+                c.spawn(shape(
+                    &art,
+                    mats,
+                    Shape::Hex,
+                    dark,
+                    Vec2::new(m(1.6 * sx), m(1.0)),
+                    Vec2::splat(m(0.45)),
+                    0.0035,
+                    0.0,
                 ));
             }
+            c.spawn(shape(
+                &art,
+                mats,
+                Shape::Hex,
+                Color::srgb(0.38, 0.32, 0.26),
+                Vec2::new(0.0, m(3.4)),
+                Vec2::splat(m(0.62)),
+                0.004,
+                0.0,
+            ));
             c.spawn((
-                Sprite::from_color(Color::srgb(2.6, 0.7, 0.2), Vec2::splat(r * 0.42)),
-                Transform::from_xyz(0.0, 0.0, 0.05),
+                Sprite::from_color(Color::srgb(2.6, 0.7, 0.2), Vec2::new(m(0.5), m(0.26))),
+                Transform::from_xyz(0.0, m(3.4), 0.005),
                 GolemEye(e),
             ));
         });
@@ -675,18 +785,28 @@ fn decorate_player(
             &mut mats,
             e,
             tf.translation.z,
-            Vec2::new(r * 1.1, r * 0.7),
+            Vec2::new(m(0.95), m(0.75)),
         );
         let mats = &mut *mats;
         commands.entity(v).with_children(|c| {
             c.spawn(shape(
                 &art,
                 mats,
+                Shape::Square,
+                Color::srgb(0.24, 0.22, 0.2),
+                Vec2::new(0.0, m(0.45)),
+                Vec2::new(m(0.55), m(0.9)),
+                0.001,
+                0.0,
+            ));
+            c.spawn(shape(
+                &art,
+                mats,
                 Shape::Circle,
                 Color::srgb(0.3, 0.26, 0.22),
-                Vec2::ZERO,
-                Vec2::splat(r),
-                0.01,
+                Vec2::new(0.0, m(1.2)),
+                Vec2::new(m(0.62), m(0.66)),
+                0.002,
                 0.0,
             ));
             c.spawn(shape(
@@ -694,14 +814,24 @@ fn decorate_player(
                 mats,
                 Shape::Circle,
                 Color::srgb(0.88, 0.82, 0.7),
-                Vec2::ZERO,
-                Vec2::splat(r * 0.8),
-                0.02,
+                Vec2::new(0.0, m(1.2)),
+                Vec2::splat(m(0.48)),
+                0.0025,
+                0.0,
+            ));
+            c.spawn(shape(
+                &art,
+                mats,
+                Shape::Circle,
+                Color::srgb(0.93, 0.8, 0.66),
+                Vec2::new(0.0, m(1.95)),
+                Vec2::splat(m(0.36)),
+                0.003,
                 0.0,
             ));
             c.spawn((
                 Pivot,
-                Transform::from_xyz(0.0, 0.0, 0.05),
+                Transform::from_xyz(0.0, m(1.15), 0.004),
                 Visibility::default(),
             ))
             .with_children(|w| {
@@ -713,7 +843,7 @@ fn decorate_player(
                 w.spawn((
                     BarrelTip,
                     Sprite::from_color(Color::WHITE, Vec2::new(r * 0.3, r * 0.55)),
-                    Transform::from_xyz(r * 1.85, 0.0, 0.01),
+                    Transform::from_xyz(r * 1.85, 0.0, 0.0002),
                 ));
             });
         });
@@ -734,58 +864,81 @@ fn decorate_extractors(
             &mut mats,
             e,
             tf.translation.z,
-            Vec2::new(s * 0.6, s * 0.4),
+            Vec2::new(s * 0.75, s * 0.65),
         );
         let mats = &mut *mats;
         commands.entity(v).with_children(|c| {
+            for sx in [-1.0, 1.0] {
+                c.spawn(shape(
+                    &art,
+                    mats,
+                    Shape::Square,
+                    Color::srgb(0.5, 0.5, 0.55),
+                    Vec2::new(s * 0.38 * sx, m(0.2)),
+                    Vec2::new(m(0.22), m(0.5)),
+                    0.001,
+                    0.0,
+                ));
+            }
             c.spawn(shape(
                 &art,
                 mats,
                 Shape::Square,
-                Color::srgb(0.2, 0.21, 0.25),
-                Vec2::ZERO,
-                Vec2::splat(s),
-                0.01,
+                Color::srgb(0.17, 0.18, 0.22),
+                Vec2::new(0.0, m(1.35)),
+                Vec2::new(s, m(2.0)),
+                0.0015,
                 0.0,
             ));
             c.spawn(shape(
                 &art,
                 mats,
                 Shape::Square,
-                Color::srgb(0.1, 0.1, 0.12),
-                Vec2::ZERO,
-                Vec2::splat(s * 0.75),
-                0.02,
+                Color::srgb(0.09, 0.09, 0.11),
+                Vec2::new(0.0, m(1.35)),
+                Vec2::new(s * 0.74, m(1.5)),
+                0.002,
                 0.0,
             ));
+            c.spawn(shape(
+                &art,
+                mats,
+                Shape::Square,
+                Color::srgb(0.32, 0.34, 0.40),
+                Vec2::new(0.0, m(2.55)),
+                Vec2::new(s, m(0.45)),
+                0.0025,
+                0.0,
+            ));
+            for (x, y) in [(-1.0, 0.45), (1.0, 0.45), (-1.0, 2.25), (1.0, 2.25)] {
+                c.spawn(shape(
+                    &art,
+                    mats,
+                    Shape::Circle,
+                    Color::srgb(0.9, 1.2, 1.6),
+                    Vec2::new(s * 0.42 * x, m(y)),
+                    Vec2::splat(m(0.11)),
+                    0.003,
+                    0.0,
+                ));
+            }
             c.spawn((
                 shape(
                     &art,
                     mats,
                     Shape::Tri,
                     Color::srgb(0.75, 0.7, 0.5),
-                    Vec2::new(0.0, -s * 0.05),
-                    Vec2::splat(s * 0.3),
-                    0.03,
+                    Vec2::new(0.0, m(1.35)),
+                    Vec2::splat(s * 0.26),
+                    0.0035,
                     -std::f32::consts::FRAC_PI_2,
                 ),
                 Spin(0.0),
             ));
             c.spawn((
-                Sprite::from_color(Color::srgb(0.4, 0.4, 0.35), Vec2::splat(s * 0.14)),
-                Transform::from_xyz(s * 0.32, s * 0.32, 0.05),
+                Sprite::from_color(Color::srgb(0.4, 0.4, 0.35), Vec2::splat(s * 0.13)),
+                Transform::from_xyz(s * 0.36, m(2.6), 0.004),
                 ExtractorLamp(e),
-            ));
-            // Drill bit pointing down at the vein.
-            c.spawn(shape(
-                &art,
-                mats,
-                Shape::Square,
-                Color::srgb(0.5, 0.5, 0.55),
-                Vec2::new(0.0, -s * 0.65),
-                Vec2::new(s * 0.18, s * 0.4),
-                0.0,
-                0.0,
             ));
         });
     }
@@ -795,47 +948,60 @@ fn decorate_pickups(
     mut commands: Commands,
     art: Res<Art>,
     mut mats: ResMut<Assets<ColorMaterial>>,
-    q: Query<(Entity, &ModulePickup), Added<ModulePickup>>,
+    q: Query<(Entity, &ModulePickup, &Transform), Added<ModulePickup>>,
 ) {
-    for (e, pk) in &q {
-        let s = m(0.5);
+    for (e, pk, tf) in &q {
+        let v = root(
+            &mut commands,
+            &art,
+            &mut mats,
+            e,
+            tf.translation.z,
+            Vec2::new(m(0.45), m(0.35)),
+        );
         let mats = &mut *mats;
-        commands
-            .entity(e)
-            .insert(Visibility::default())
-            .with_children(|c| {
-                c.spawn(shape(
+        commands.entity(v).with_children(|c| {
+            c.spawn((
+                shape(
                     &art,
                     mats,
                     Shape::Diamond,
                     Color::srgb(1.6, 1.3, 0.4),
-                    Vec2::ZERO,
-                    Vec2::splat(s),
+                    Vec2::new(0.0, m(0.5)),
+                    Vec2::new(m(0.4), m(0.5)),
+                    0.001,
                     0.0,
-                    0.0,
-                ));
-                c.spawn((
-                    Text2d::new(pk.kind.glyph()),
-                    TextFont {
-                        font_size: FontSize::Px(9.0),
-                        ..default()
-                    },
-                    TextColor(Color::srgb(1.0, 0.95, 0.7)),
-                    Transform::from_xyz(0.0, s * 1.6, 0.1),
-                ));
-            });
+                ),
+                Spin(2.5),
+            ));
+            c.spawn((
+                Text2d::new(pk.kind.glyph()),
+                TextFont {
+                    font_size: FontSize::Px(9.0),
+                    ..default()
+                },
+                TextColor(Color::srgb(1.0, 0.95, 0.7)),
+                Transform::from_xyz(0.0, m(1.25), 0.002),
+            ));
+        });
     }
 }
 
+/// Launcher rounds fly on the ground plane; their glow is drawn at muzzle height.
 fn decorate_projectiles(
     mut commands: Commands,
-    q: Query<(Entity, &ProjectileLook), Added<ProjectileLook>>,
+    basis: Res<ViewBasis>,
+    q: Query<(Entity, &ProjectileLook, &Transform), Added<ProjectileLook>>,
 ) {
-    for (e, look) in &q {
-        commands.entity(e).insert(Sprite::from_color(
-            hdr(look.0, 4.0),
-            Vec2::new(m(1.2), m(0.45)),
-        ));
+    for (e, look, tf) in &q {
+        let lift = tf.rotation.inverse() * (basis.up() * m(1.1)).extend(0.0);
+        commands
+            .entity(e)
+            .insert(Visibility::default())
+            .with_child((
+                Sprite::from_color(hdr(look.0, 4.0), Vec2::new(m(1.2), m(0.45))),
+                Transform::from_translation(lift.truncate().extend(0.0)),
+            ));
     }
 }
 
@@ -869,6 +1035,7 @@ fn spawn_fx(
     art: Res<Art>,
     mut mats: ResMut<Assets<ColorMaterial>>,
     mut events: MessageReader<Fx>,
+    basis: Res<ViewBasis>,
     mut rng: ResMut<FxRng>,
     mut shake: ResMut<Shake>,
     existing: Query<(), With<Particle>>,
@@ -909,8 +1076,9 @@ fn spawn_fx(
             );
         }
     };
+    let lift = basis.up() * m(1.0);
     for ev in events.read() {
-        match *ev {
+        match lifted(*ev, lift) {
             Fx::Muzzle { pos, dir, color } => burst(
                 &mut commands,
                 &mut rng,
@@ -1110,7 +1278,7 @@ fn spawn_fx(
         budget -= 1;
         spawn_particle(
             &mut commands,
-            tf.translation.truncate(),
+            tf.translation.truncate() + lift * 1.1,
             Vec2::ZERO,
             Color::srgba(1.5, 1.4, 0.9, 0.5),
             m(0.3),
@@ -1118,6 +1286,53 @@ fn spawn_fx(
             0.0,
             -m(1.5),
         );
+    }
+}
+
+/// Raise point effects from the ground plane to body height.
+fn lifted(ev: Fx, lift: Vec2) -> Fx {
+    match ev {
+        Fx::Muzzle { pos, dir, color } => Fx::Muzzle {
+            pos: pos + lift,
+            dir,
+            color,
+        },
+        Fx::Beam {
+            from,
+            to,
+            color,
+            power,
+        } => Fx::Beam {
+            from: from + lift,
+            to: to + lift,
+            color,
+            power,
+        },
+        Fx::Hit {
+            pos,
+            target,
+            color,
+            power,
+        } => Fx::Hit {
+            pos: pos + lift,
+            target,
+            color,
+            power,
+        },
+        Fx::Deflect { pos, dir } => Fx::Deflect {
+            pos: pos + lift,
+            dir,
+        },
+        Fx::Punch { pos, dir } => Fx::Punch {
+            pos: pos + lift,
+            dir,
+        },
+        Fx::Steam { pos } => Fx::Steam { pos: pos + lift },
+        Fx::Burst { pos, color } => Fx::Burst {
+            pos: pos + lift * 0.6,
+            color,
+        },
+        other => other,
     }
 }
 
@@ -1204,26 +1419,6 @@ fn shockwaves(
     }
 }
 
-fn pulses(
-    mut commands: Commands,
-    time: Res<Time>,
-    mut q: Query<(Entity, &mut Pulse, &Children)>,
-    mut roots: Query<&mut Transform, With<VisualRoot>>,
-) {
-    for (e, mut p, children) in &mut q {
-        p.0 -= time.delta_secs();
-        let s = 1.0 + 0.18 * (p.0 / 0.12).max(0.0);
-        for c in children.iter() {
-            if let Ok(mut tf) = roots.get_mut(c) {
-                tf.scale = Vec3::splat(s);
-            }
-        }
-        if p.0 <= 0.0 {
-            commands.entity(e).remove::<Pulse>();
-        }
-    }
-}
-
 fn spins(time: Res<Time>, mut q: Query<(&Spin, &mut Transform)>) {
     for (s, mut tf) in &mut q {
         tf.rotate_z(s.0 * time.delta_secs());
@@ -1233,13 +1428,20 @@ fn spins(time: Res<Time>, mut q: Query<(&Spin, &mut Transform)>) {
 fn floaters(
     mut commands: Commands,
     time: Res<Time>,
+    basis: Res<ViewBasis>,
     mut q: Query<(Entity, &mut Floater, &mut Transform, &mut TextColor)>,
 ) {
     let dt = time.delta_secs();
+    let (rot, scale) = basis.billboard();
+    let up = basis.up();
     for (e, mut f, mut tf, mut c) in &mut q {
+        let base = *f.base.get_or_insert(tf.translation.truncate());
         f.life -= dt;
-        tf.translation.y += m(4.0) * dt;
-        tf.scale = Vec3::splat(1.0 + 0.3 * ((f.life - 1.0) / 0.2).clamp(0.0, 1.0));
+        let age = 1.2 - f.life;
+        tf.translation = (base + up * (m(2.2) + m(4.0) * age)).extend(tf.translation.z);
+        tf.rotation = rot;
+        // Counter the zoom too, so floaters keep a constant on-screen size.
+        tf.scale = scale * basis.zoom * 1.6 * (1.0 + 0.3 * ((f.life - 1.0) / 0.2).clamp(0.0, 1.0));
         c.0.set_alpha(f.life.clamp(0.0, 1.0));
         if f.life <= 0.0 {
             commands.entity(e).despawn();
@@ -1248,13 +1450,15 @@ fn floaters(
 }
 
 fn barrel(
+    basis: Res<ViewBasis>,
     player: Single<&Player>,
     frames: Query<&FrameState>,
     mut pivot: Single<&mut Transform, With<Pivot>>,
     mut barrel: Single<(&mut Sprite, &mut Visibility), (With<Barrel>, Without<BarrelTip>)>,
     mut tip: Single<(&mut Sprite, &mut Visibility), (With<BarrelTip>, Without<Barrel>)>,
 ) {
-    pivot.rotation = Quat::from_rotation_z(player.aim.to_angle());
+    // The pivot lives in upright billboard space: aim at the *screen* direction.
+    pivot.rotation = Quat::from_rotation_z(basis.world_to_screen(player.aim).to_angle());
     let Some(frame) = player.equipped.and_then(|e| frames.get(e).ok()) else {
         *barrel.1 = Visibility::Hidden;
         *tip.1 = Visibility::Hidden;

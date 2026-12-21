@@ -224,7 +224,7 @@ fn update_hud(
     if resonance.raids > 0 {
         s += &format!("Raids survived/triggered: {}\n", resonance.raids);
     }
-    s += "\nWASD move | LMB fire/punch | Tab/E workbench | Q next frame | F collect";
+    s += "\nWASD move | LMB fire/punch | Tab/E workbench | Q next frame | F collect | F1 view";
     texts.p1().0 = s;
 
     let pos = ptf.translation.truncate();

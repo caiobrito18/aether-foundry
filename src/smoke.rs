@@ -1042,7 +1042,7 @@ fn stage(world: &mut World, s: &mut Script, _game_t: f32) -> Flow {
                 if hit {
                     // Follow the action for the final screenshot.
                     if let Some(tf) = world.get::<Transform>(ex) {
-                        let p = tf.translation.truncate() + Vec2::new(-m(14.0), m(6.0));
+                        let p = tf.translation.truncate() + Vec2::new(-m(4.0), m(1.0));
                         teleport(world, p);
                     }
                     if s.timer > s.mark + 1.5 {
@@ -1062,9 +1062,26 @@ fn stage(world: &mut World, s: &mut Script, _game_t: f32) -> Flow {
             Flow::Stay
         }
 
+        // 18. Toggle the camera to top-down (F1) and back: both views render the same game.
         18 => {
+            if s.frames == 1 {
+                screenshot(world, &dir, "06_iso.png");
+                s.queue
+                    .extend([Act::Key(KeyCode::F1), Act::Wait(1), Act::KeyUp(KeyCode::F1)]);
+                return Flow::Stay;
+            }
+            if s.timer > 1.5 && s.count == 0 {
+                s.count = 1;
+                let mode = world.resource::<crate::view::ViewBasis>().mode;
+                s.check(
+                    "F1 toggles the top-down view",
+                    mode == crate::view::ViewMode::TopDown,
+                    format!("{mode:?}"),
+                );
+                screenshot(world, &dir, "07_topdown.png");
+            }
             // Give the last screenshot time to be written before exiting.
-            if s.timer > 3.0 {
+            if s.timer > 4.0 {
                 s.stage = FINISH;
             }
             Flow::Stay
