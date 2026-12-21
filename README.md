@@ -34,8 +34,19 @@ Reference wirings for every beat are in `src/core/rigs.rs`. Each beat has a unit
 | Workbench | Pick from the palette. L-click a cell to place or clear, R-click to rotate (R-click an empty cell turns the placement facing). Fabrication and extractor deployment are one-click buttons. |
 | Q | Next carried frame / bare hands |
 | F | Collect an extractor's hopper |
+| F1 | Toggle isometric 2.5D view / classic top-down view |
 
 Standing in the camp beacon's ring heals you. Being knocked out sends you back to camp with gear intact.
+
+## 2.5D isometric view
+
+The game starts in an isometric view; F1 toggles classic top-down (animated). The simulation never changes:
+physics, AI, beams and rules stay on a flat 2D plane. Only presentation differs:
+
+- **Camera:** rotated 45 degrees and squashed vertically by half, which turns the ground into an isometric diamond. Mouse aim converts screen to world through the camera, so it stays exact.
+- **Billboards:** each entity's visuals (`VisualRoot`) are counter-transformed every frame so they stand upright. Art is drawn with height (trunks under canopies, shaded rock mounds, legged golems). Shadows and ground decals stay on the plane.
+- **Depth:** billboards are sorted by screen height, so lower on screen draws in front. Tree canopies fade when the player walks behind them.
+- **Controls:** WASD is screen-relative in both views. Hits, beams and projectile glows are lifted to body height.
 
 ## Rules (as implemented)
 
@@ -74,6 +85,7 @@ src/combat/    compile_tools (Changed<ChassisGrid>), FireTool pipeline, beams, C
                the single Hit resolution path, detonation, extractor timers
 src/ui/        non-pausing Display::Grid workbench + telemetry strip, click-through HUD
 src/fx.rs      procedural vector art, bloom, particles, shockwaves, camera shake
+src/view.rs    isometric 2.5D projection: camera basis, billboards, depth sort, canopy fade
 src/smoke.rs   scripted verification run (drives the real UI with its own picking pointer)
 ```
 
@@ -102,7 +114,19 @@ installer and no VC++ redistributable, because the CRT is statically linked (`.c
 executables. The script detects this and explains what to do. Exclude `target\` in the antivirus, or build via CI.
 Code-sign before shipping widely.
 
-## Previous version
+## Timeline
 
-The original, broader prototype (refinery, replicator, six machine types, different rules) is preserved in
+| Date | Milestone | Where |
+|---|---|---|
+| 2026-12-10 | **First prototype from the GDD.** Engine-agnostic rules crate (forces/materials, grid compiler, Regulated/Unthrottled frames, trauma); playable Bevy + avian2d slice with drones, crawlers, biomes, a keyboard-driven live grid editor, crafting and resonance raids. | `00edd71` (`master`) |
+| 2026-12-10 | **Stages 3–4 machines.** Auto-Drill, Refinery, Storage Depot, Diagnostic Bench, Auto-Assembler, Replicator; fuel, conveyor links, synthetic clones, raids targeting the loudest machine. | `00edd71` |
+| 2026-12-10 | **Graphics pass.** Procedural vector art, HDR bloom, shadows, biome-tinted ground, particles, shockwaves, camera shake, HUD bars. | `00edd71` |
+| 2026-12-10 | **Windows build.** `dist` profile (fat LTO, stripped), static CRT, no console, embedded icon/version info, `build-windows` script with antivirus diagnostics, GitHub Actions workflow. | `00edd71` |
+| 2026-12-16 | **Snapshot** of the original prototype before the rebuild. | `00edd71` |
+| 2026-12-16 | **MVP rebuild to spec, Phases 0–1.** Minimal 2D Bevy feature set; pure `src/core` (spec module table, compile-on-edit, frame failure modes, telemetry badges, economy) with 38 tests including one per loop beat and a purity check. | `101ec36` |
+| 2026-12-16 | **MVP rebuild, Phases 2–4.** Hand-placed 512 m clearing, Scrap-Golems, the shared `FireTool` pipeline for handhelds and the Automated Extractor, single hit-resolution path, catastrophic detonation with module pickups, non-pausing `Display::Grid` workbench, click-through HUD; `AETHER_SMOKE` scripted run of the whole loop (23 checks) driving the real UI. | `101ec36` |
+| 2026-12-17 | **Published** to GitHub: `master` (snapshot) and `mvp-spec-rebuild`. | — |
+| 2026-12-17 | **Isometric 2.5D view.** 45° squashed camera, upright billboard art with height, screen-depth sorting, canopy fade, screen-relative WASD, F1 toggle to top-down; scripted run extended to 24 checks. | `iso-view` |
+
+The original, broader prototype (refinery, replicator, six machine types, different rules) remains available at
 commit `00edd71` on `master`.

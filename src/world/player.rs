@@ -103,7 +103,11 @@ pub fn equip_next(player: &mut Player, carried: impl Iterator<Item = Entity>) {
     };
 }
 
-fn movement(keys: Res<ButtonInput<KeyCode>>, mut q: Single<&mut LinearVelocity, With<Player>>) {
+fn movement(
+    keys: Res<ButtonInput<KeyCode>>,
+    basis: Res<crate::view::ViewBasis>,
+    mut q: Single<&mut LinearVelocity, With<Player>>,
+) {
     let mut dir = Vec2::ZERO;
     if keys.pressed(KeyCode::KeyW) {
         dir.y += 1.0;
@@ -117,7 +121,8 @@ fn movement(keys: Res<ButtonInput<KeyCode>>, mut q: Single<&mut LinearVelocity, 
     if keys.pressed(KeyCode::KeyD) {
         dir.x += 1.0;
     }
-    let target = dir.normalize_or_zero() * m(MOVE_SPEED_M);
+    // WASD is screen-relative: W walks up the screen in either view.
+    let target = basis.screen_to_world(dir).normalize_or_zero() * m(MOVE_SPEED_M);
     // Ease toward the target so knockback impulses still carry.
     q.0 = q.0.lerp(target, 0.2);
 }
