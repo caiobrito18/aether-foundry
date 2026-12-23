@@ -1,0 +1,52 @@
+[package]
+name = "aether-foundry-mobile"
+version = "0.2.0"
+edition = "2024"
+description = "Aether-Foundry for Android and iOS (the game lives in the root crate)"
+publish = false
+
+# Android loads a cdylib (NativeActivity); iOS links a staticlib from Xcode.
+[lib]
+name = "aether_foundry_mobile"
+path = "src/lib.rs"
+crate-type = ["cdylib", "staticlib"]
+
+[dependencies]
+aether-foundry = { path = ".." }
+bevy = { version = "0.20.1", default-features = false }
+
+# NativeActivity: no Java/Gradle project needed (packaged by cargo-apk).
+[target.'cfg(target_os = "android")'.dependencies]
+bevy = { version = "0.20.1", default-features = false, features = ["android-native-activity"] }
+
+# ---- Android packaging (cargo-apk) ---------------------------------------------
+# Build with scripts/build-android.ps1 (Windows) or scripts/build-android.sh.
+
+[package.metadata.android]
+package = "com.aetherfoundry.game"
+apk_name = "AetherFoundry"
+build_targets = ["aarch64-linux-android"]
+resources = "android/res"
+strip = "strip"
+
+[package.metadata.android.sdk]
+min_sdk_version = 26
+target_sdk_version = 35
+
+[package.metadata.android.application]
+label = "Aether-Foundry"
+icon = "@mipmap/ic_launcher"
+theme = "@android:style/Theme.NoTitleBar.Fullscreen"
+
+[package.metadata.android.application.activity]
+orientation = "sensorLandscape"
+config_changes = "orientation|screenSize|screenLayout|keyboardHidden|keyboard|navigation|uiMode"
+
+# Bevy renders with Vulkan (preferred) or GLES 3.
+[[package.metadata.android.uses_feature]]
+opengles_version = [3, 0]
+required = true
+
+# Release signing: set by scripts/build-android.* from env vars
+# (AETHER_KEYSTORE / AETHER_KEYSTORE_PASSWORD); debug builds use the
+# auto-generated debug keystore.

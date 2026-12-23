@@ -14,14 +14,17 @@ pub enum Resource {
     Charcoal,
     /// Overkill product of ore.
     Slag,
+    /// Outer-ring reward: needed for Chain Coils and Fragment Heads.
+    Crystal,
 }
 
 impl Resource {
-    pub const ALL: [Resource; 4] = [
+    pub const ALL: [Resource; 5] = [
         Resource::Wood,
         Resource::Iron,
         Resource::Charcoal,
         Resource::Slag,
+        Resource::Crystal,
     ];
 
     pub fn name(self) -> &'static str {
@@ -30,6 +33,7 @@ impl Resource {
             Resource::Iron => "Iron",
             Resource::Charcoal => "Charcoal",
             Resource::Slag => "Slag",
+            Resource::Crystal => "Aether Crystal",
         }
     }
 }
@@ -110,6 +114,24 @@ pub const RECIPES: &[Recipe] = &[
         item: Craftable::AutomatedExtractor,
         cost: &[(Iron, 8), (Wood, 6)],
     },
+    // Delivery modules: blast and ricochet from iron; chain and fragment need
+    // outer-ring crystal, so exploration buys the crowd-control tools.
+    Recipe {
+        item: Craftable::Module(ModuleKind::BlastCharge),
+        cost: &[(Iron, 3), (Charcoal, 1)],
+    },
+    Recipe {
+        item: Craftable::Module(ModuleKind::RicochetPlate),
+        cost: &[(Iron, 3)],
+    },
+    Recipe {
+        item: Craftable::Module(ModuleKind::ChainCoil),
+        cost: &[(Iron, 2), (Crystal, 2)],
+    },
+    Recipe {
+        item: Craftable::Module(ModuleKind::FragmentHead),
+        cost: &[(Iron, 2), (Crystal, 2)],
+    },
 ];
 
 pub fn recipe(item: Craftable) -> Option<&'static Recipe> {
@@ -152,6 +174,8 @@ pub enum NodeKind {
     LooseBranch,
     TimberTree,
     IronVein,
+    /// Outer ring: high floor, forces multi-channel amps or volatile rigs.
+    AetherCrystal,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -167,6 +191,7 @@ impl NodeKind {
             NodeKind::LooseBranch => "Loose Branch",
             NodeKind::TimberTree => "Timber Tree",
             NodeKind::IronVein => "Iron Ore Vein",
+            NodeKind::AetherCrystal => "Aether Crystal",
         }
     }
 
@@ -175,6 +200,7 @@ impl NodeKind {
             NodeKind::LooseBranch => MaterialResistance::node(4.0, 1.0, Some(60.0)),
             NodeKind::TimberTree => MaterialResistance::node(120.0, 20.0, Some(100.0)),
             NodeKind::IronVein => MaterialResistance::node(250.0, 65.0, Some(200.0)),
+            NodeKind::AetherCrystal => MaterialResistance::node(300.0, 160.0, Some(380.0)),
         }
     }
 
@@ -195,6 +221,11 @@ impl NodeKind {
                 slag: Slag,
                 amount: 5,
             },
+            NodeKind::AetherCrystal => NodeYield {
+                pure: Crystal,
+                slag: Slag,
+                amount: 3,
+            },
         }
     }
 
@@ -205,6 +236,7 @@ impl NodeKind {
             NodeKind::LooseBranch => 20.0,
             NodeKind::TimberTree => 45.0,
             NodeKind::IronVein => 0.0,
+            NodeKind::AetherCrystal => 90.0,
         }
     }
 }
@@ -287,6 +319,21 @@ mod tests {
         assert_eq!(
             recipe(Craftable::Frame(FrameKind::Volatile)).unwrap().cost,
             &[(Iron, 15)]
+        );
+    }
+
+    #[test]
+    fn crystal_floor_rejects_mid_game_rigs() {
+        use crate::core::force::HitOutcome;
+        let crystal = NodeKind::AetherCrystal.material();
+        // The step-3 breaker (125) deflects; a 175-force overclocked amp rig mines it.
+        assert_eq!(
+            crystal.classify(&ForceVector::new(50.0, 60.0, 10.0, 5.0)),
+            HitOutcome::Deflected
+        );
+        assert_eq!(
+            crystal.classify(&ForceVector::new(65.0, 80.0, 20.0, 10.0)),
+            HitOutcome::PureYield
         );
     }
 

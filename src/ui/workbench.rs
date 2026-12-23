@@ -3,7 +3,9 @@
 //! * Tab / E toggles it. The world keeps running underneath.
 //! * Palette: pick a module (or Erase). Left-click a cell to place / clear,
 //!   right-click to rotate (right-click an empty cell to turn the placement facing).
-//! * Fabrication: one click per recipe.
+//! * Fabrication: one click per recipe, grouped into Chassis / Modifiers /
+//!   Outputs / Other. Hovering any palette or recipe button shows a tooltip
+//!   (see `tooltip.rs`, text in `info.rs`).
 //! * Telemetry strip: output force per channel, net chassis damage, status badge.
 //!
 //! Edits go through `&mut ChassisGrid`, which trips `Changed<ChassisGrid>` and
@@ -18,11 +20,13 @@ use aether_foundry::core::grid::{
 use aether_foundry::core::telemetry::{StatusBadge, status_badge};
 use bevy::prelude::*;
 
-use super::{PANEL_BG, PANEL_BORDER, TEXT, TEXT_DIM, label};
+use super::info::{self, Section};
+use super::tooltip::Tip;
+use super::{ACCENT, BUTTON_BG, BUTTON_GO, PANEL_BG, PANEL_BORDER, TEXT, TEXT_DIM, label};
 use crate::combat::{AutomatedExtractor, Carried, spawn_carried_frame, spawn_extractor};
 use crate::fx::Floater;
 use crate::world::ResourceNode;
-use crate::world::golem::Golem;
+use crate::world::enemy::Enemy;
 use crate::world::pickups::Pack;
 use crate::world::player::Player;
 use crate::{GameSet, m};
@@ -41,6 +45,9 @@ pub enum Target {
 pub enum Selection {
     Module(ModuleKind),
     Erase,
+    /// Tap a cell to rotate it (tap an empty cell to turn the placement
+    /// facing): right-click for touch screens.
+    Rotate,
 }
 
 #[derive(Resource, Debug)]
@@ -114,6 +121,7 @@ impl Plugin for WorkbenchPlugin {
         app.init_resource::<Workbench>()
             .add_systems(Startup, spawn_workbench)
             .add_systems(Update, toggle.in_set(GameSet::Input))
+            .add_systems(Update, wheel_scroll.in_set(GameSet::Present))
             .add_systems(
                 Update,
                 (rebuild_grid, refresh).chain().in_set(GameSet::Present),
@@ -240,8 +248,10 @@ fn spawn_workbench(mut commands: Commands) {
                 display: Display::None,
                 position_type: PositionType::Absolute,
                 right: px(10),
-                top: px(10),
+                top: px(70),
                 width: px(600),
+                max_height: Val::Vh(88.0),
+                overflow: Overflow::scroll_y(),
                 flex_direction: FlexDirection::Column,
                 padding: UiRect::all(px(12)),
                 row_gap: px(8),
@@ -251,19 +261,22 @@ fn spawn_workbench(mut commands: Commands) {
             },
             BackgroundColor(PANEL_BG),
             BorderColor::all(PANEL_BORDER),
+            BoxShadow::new(Color::BLACK.with_alpha(0.5), px(0), px(4), px(0), px(14)),
+            ScrollPosition::default(),
         ))
+        .observe(super::pause::drag_scroll)
         .with_children(|root| {
             // Header: what we're editing + target controls.
             root.spawn(Node { flex_direction: FlexDirection::Row, column_gap: px(8), align_items: AlignItems::Center, ..default() })
                 .with_children(|row| {
-                    row.spawn((TargetText, label("", 15.0, Color::srgb(1.0, 0.9, 0.6)), Node { flex_grow: 1.0, ..default() }));
-                    row.spawn((button_node(), BackgroundColor(Color::srgb(0.15, 0.18, 0.24)), BorderColor::all(PANEL_BORDER)))
+                    row.spawn((TargetText, label("", 15.0, ACCENT), Node { flex_grow: 1.0, ..default() }));
+                    row.spawn((button_node(), BackgroundColor(BUTTON_BG), BorderColor::all(PANEL_BORDER)))
                         .with_child(label("Next frame (Q)", 12.0, TEXT))
                         .observe(|_: On<PointerClick>, mut player: Single<&mut Player>, carried: Query<Entity, With<Carried>>, mut wb: ResMut<Workbench>| {
                             wb.target = Target::Hand;
                             crate::world::player::equip_next(&mut player, carried.iter());
                         });
-                    row.spawn((button_node(), BackgroundColor(Color::srgb(0.15, 0.18, 0.24)), BorderColor::all(PANEL_BORDER)))
+                    row.spawn((button_node(), BackgroundColor(BUTTON_BG), BorderColor::all(PANEL_BORDER)))
                         .with_child(label("Hand / Machine", 12.0, TEXT))
                         .observe(
                             |_: On<PointerClick>, mut wb: ResMut<Workbench>, player: Single<&Transform, With<Player>>, machines: Query<(Entity, &Transform), With<AutomatedExtractor>>| {
@@ -291,14 +304,28 @@ fn spawn_workbench(mut commands: Commands) {
                     },
                     BackgroundColor(Color::srgba(0.0, 0.0, 0.0, 0.35)),
                 ));
-                row.spawn(Node { flex_direction: FlexDirection::Column, row_gap: px(3), flex_grow: 1.0, ..default() }).with_children(|pal| {
-                    pal.spawn(label("PALETTE  (L-click cell: place/clear, R-click: rotate)", 11.0, TEXT_DIM));
-                    let entries = ModuleKind::ALL.iter().map(|&k| Selection::Module(k)).chain([Selection::Erase]);
-                    for sel in entries {
-                        pal.spawn((PaletteButton(sel), button_node(), BackgroundColor(Color::NONE), BorderColor::all(PANEL_BORDER)))
-                            .with_child((PaletteText(sel), label("", 12.0, TEXT)))
-                            .observe(move |_: On<PointerClick>, mut wb: ResMut<Workbench>| wb.selected = sel);
-                    }
+                row.spawn(Node { flex_direction: FlexDirection::Column, row_gap: px(4), flex_grow: 1.0, ..default() }).with_children(|pal| {
+                    pal.spawn(label("PALETTE  (hover for details)", 11.0, TEXT_DIM));
+                    pal.spawn(Node {
+                        display: Display::Grid,
+                        grid_template_columns: RepeatedGridTrack::flex(2, 1.0),
+                        row_gap: px(3),
+                        column_gap: px(4),
+                        ..default()
+                    })
+                    .with_children(|g| {
+                        let entries = ModuleKind::ALL.iter().map(|&k| Selection::Module(k)).chain([Selection::Rotate, Selection::Erase]);
+                        for sel in entries {
+                            let tip = match sel {
+                                Selection::Module(k) => Tip::Module(k),
+                                Selection::Erase => Tip::Erase,
+                                Selection::Rotate => Tip::Rotate,
+                            };
+                            g.spawn((PaletteButton(sel), tip, compact_node(), BackgroundColor(Color::NONE), BorderColor::all(PANEL_BORDER)))
+                                .with_child((PaletteText(sel), label("", 11.0, TEXT)))
+                                .observe(move |_: On<PointerClick>, mut wb: ResMut<Workbench>| wb.selected = sel);
+                        }
+                    });
                     pal.spawn((FacingText, label("", 11.0, TEXT_DIM)));
                 });
             });
@@ -316,31 +343,92 @@ fn spawn_workbench(mut commands: Commands) {
                 });
 
             // Fabrication.
-            root.spawn(label("FABRICATE  (one click)", 11.0, TEXT_DIM));
-            root.spawn(Node {
-                display: Display::Grid,
-                grid_template_columns: RepeatedGridTrack::flex(2, 1.0),
-                row_gap: px(3),
-                column_gap: px(6),
-                ..default()
-            })
-            .with_children(|grid| {
-                for (i, r) in RECIPES.iter().enumerate() {
-                    let item = r.item;
-                    grid.spawn((FabButton(i), button_node(), BackgroundColor(Color::NONE), BorderColor::all(PANEL_BORDER)))
-                        .with_child((FabText(i), label("", 12.0, TEXT)))
-                        .observe(move |_: On<PointerClick>, mut commands: Commands, mut pack: ResMut<Pack>, mut player: Single<(&mut Player, &Transform)>| {
-                            let (ref mut p, tf) = *player;
-                            let (msg, color) = match fabricate(&mut commands, &mut pack, p, item) {
-                                Ok(m) => (m, Color::srgb(0.6, 1.0, 0.6)),
-                                Err(e) => (e, Color::srgb(1.0, 0.5, 0.4)),
-                            };
-                            commands.spawn(Floater::bundle(tf.translation.truncate(), msg, color));
+            root.spawn(label("FABRICATE  (one click - hover for details)", 11.0, TEXT_DIM));
+            // Chassis | Outputs | Other side by side, then the Modifiers grid.
+            root.spawn(Node { column_gap: px(8), ..default() }).with_children(|row| {
+                for sec in [Section::Chassis, Section::Outputs, Section::Other] {
+                    row.spawn(Node { flex_direction: FlexDirection::Column, row_gap: px(3), flex_grow: 1.0, flex_basis: px(0), ..default() })
+                        .with_children(|col| {
+                            section_header(col, sec);
+                            fab_tiles(col, sec);
+                            if sec == Section::Other {
+                                deploy_button(col);
+                            }
                         });
                 }
             });
-            root.spawn((button_node(), BackgroundColor(Color::srgb(0.16, 0.2, 0.16)), BorderColor::all(PANEL_BORDER)))
-                .with_child(label("Deploy Extractor at nearest Iron Vein", 12.0, TEXT))
+            root.spawn(Node { flex_direction: FlexDirection::Column, row_gap: px(3), ..default() }).with_children(|col| {
+                section_header(col, Section::Modifiers);
+                col.spawn(Node {
+                    display: Display::Grid,
+                    grid_template_columns: RepeatedGridTrack::flex(3, 1.0),
+                    row_gap: px(3),
+                    column_gap: px(5),
+                    ..default()
+                })
+                .with_children(|g| fab_tiles(g, Section::Modifiers));
+            });
+            root.spawn(label("Tab/E close - the world keeps running.  F at an extractor: collect hopper.", 11.0, TEXT_DIM));
+        });
+}
+
+/// A section title with its colour bar.
+fn section_header(p: &mut ChildSpawnerCommands, sec: Section) {
+    p.spawn(Node { align_items: AlignItems::Center, column_gap: px(6), margin: UiRect::top(px(2)), ..default() })
+        .with_children(|h| {
+            h.spawn((Node { width: px(3), height: px(11), ..default() }, BackgroundColor(sec.color())));
+            h.spawn(label(sec.title(), 11.0, sec.color()));
+            h.spawn(label(sec.hint(), 10.0, TEXT_DIM));
+        });
+}
+
+/// One tile per recipe in `sec` (button index = recipe index).
+fn fab_tiles(p: &mut ChildSpawnerCommands, sec: Section) {
+    for (i, r) in RECIPES.iter().enumerate() {
+        if info::section_of(r.item) != sec {
+            continue;
+        }
+        let item = r.item;
+        p.spawn((
+            FabButton(i),
+            Tip::Craft(i),
+            Node {
+                padding: UiRect::new(px(7), px(6), px(3), px(3)),
+                border: UiRect::new(px(3), px(1), px(1), px(1)),
+                border_radius: BorderRadius::all(px(4)),
+                ..default()
+            },
+            BackgroundColor(Color::NONE),
+            BorderColor {
+                left: sec.color().with_alpha(0.8),
+                ..BorderColor::all(PANEL_BORDER)
+            },
+        ))
+        .with_child((FabText(i), label("", 11.0, TEXT)))
+        .observe(move |_: On<PointerClick>, mut commands: Commands, mut pack: ResMut<Pack>, mut player: Single<(&mut Player, &Transform)>| {
+            let (ref mut p, tf) = *player;
+            let (msg, color) = match fabricate(&mut commands, &mut pack, p, item) {
+                Ok(m) => (m, Color::srgb(0.6, 1.0, 0.6)),
+                Err(e) => (e, Color::srgb(1.0, 0.5, 0.4)),
+            };
+            commands.spawn(Floater::bundle(tf.translation.truncate(), msg, color));
+        });
+    }
+}
+
+fn compact_node() -> Node {
+    Node {
+        padding: UiRect::axes(px(6), px(2)),
+        border: UiRect::all(px(1)),
+        border_radius: BorderRadius::all(px(4)),
+        align_items: AlignItems::Center,
+        ..default()
+    }
+}
+
+fn deploy_button(p: &mut ChildSpawnerCommands) {
+    p.spawn((button_node(), BackgroundColor(BUTTON_GO), BorderColor::all(PANEL_BORDER)))
+                .with_child(label("Deploy at nearest Iron Vein", 11.0, TEXT))
                 .observe(
                     |_: On<PointerClick>,
                      mut commands: Commands,
@@ -363,8 +451,28 @@ fn spawn_workbench(mut commands: Commands) {
                         }
                     },
                 );
-            root.spawn(label("Tab/E close - the world keeps running.  F at an extractor: collect hopper.", 11.0, TEXT_DIM));
-        });
+}
+
+/// Mouse wheel scrolls the workbench while hovering it.
+fn wheel_scroll(
+    mut wheel: MessageReader<bevy::input::mouse::MouseWheel>,
+    over: Res<super::PointerOverUi>,
+    wb: Res<Workbench>,
+    mut root: Single<(&mut ScrollPosition, &ComputedNode), With<Root>>,
+) {
+    let dy: f32 = wheel
+        .read()
+        .map(|w| match w.unit {
+            bevy::input::mouse::MouseScrollUnit::Line => w.y * 32.0,
+            bevy::input::mouse::MouseScrollUnit::Pixel => w.y,
+        })
+        .sum();
+    if !wb.open || !over.0 || dy == 0.0 {
+        return;
+    }
+    let (ref mut pos, node) = *root;
+    let max = (node.content_size().y - node.size().y).max(0.0) * node.inverse_scale_factor();
+    pos.0.y = (pos.0.y - dy).clamp(0.0, max);
 }
 
 fn nearest_machine(
@@ -448,7 +556,7 @@ fn rebuild_grid(
                           player: Single<(&Player, &Transform)>,
                           mut grids: Query<&mut ChassisGrid>| {
                         let primary = match ev.button {
-                            PointerButton::Primary => true,
+                            PointerButton::Primary => wb.selected != Selection::Rotate,
                             PointerButton::Secondary => false,
                             PointerButton::Middle => return,
                         };
@@ -480,6 +588,10 @@ fn module_color(kind: ModuleKind) -> Color {
         ModuleKind::KineticAmp => Color::srgb(0.42, 0.4, 0.14),
         ModuleKind::ChemOverclocker => Color::srgb(0.45, 0.12, 0.35),
         ModuleKind::RegulatorValve => Color::srgb(0.14, 0.26, 0.45),
+        ModuleKind::BlastCharge => Color::srgb(0.55, 0.25, 0.08),
+        ModuleKind::ChainCoil => Color::srgb(0.15, 0.3, 0.55),
+        ModuleKind::RicochetPlate => Color::srgb(0.3, 0.32, 0.36),
+        ModuleKind::FragmentHead => Color::srgb(0.45, 0.35, 0.12),
         ModuleKind::MuzzleEmitter(_) => Color::srgb(0.16, 0.42, 0.2),
     }
 }
@@ -515,24 +627,26 @@ fn reference_target(
             &Transform,
             &MaterialResistance,
             Option<&ResourceNode>,
-            Has<Golem>,
+            Option<&Enemy>,
         ),
         Without<Player>,
     >,
 ) -> Option<(String, MaterialResistance)> {
     targets
         .iter()
-        .filter(|(_, mat, node, golem)| {
-            (*golem || node.is_some_and(|n| n.is_available())) && !mat.is_destroyed()
+        .filter(|(_, mat, node, enemy)| {
+            (enemy.is_some() || node.is_some_and(|n| n.is_available())) && !mat.is_destroyed()
         })
-        .map(|(tf, mat, node, _)| (tf.translation.truncate().distance(from), mat, node))
-        .filter(|(d, _, _)| *d < m(20.0))
+        .map(|(tf, mat, node, enemy)| (tf.translation.truncate().distance(from), mat, node, enemy))
+        .filter(|(d, ..)| *d < m(20.0))
         .min_by(|a, b| a.0.total_cmp(&b.0))
-        .map(|(_, mat, node)| {
-            (
-                node.map_or("Scrap-Golem".to_string(), |n| n.kind.name().to_string()),
-                *mat,
-            )
+        .map(|(_, mat, node, enemy)| {
+            let name = match (node, enemy) {
+                (Some(n), _) => n.kind.name(),
+                (None, Some(e)) => e.kind.spec().name,
+                _ => "target",
+            };
+            (name.to_string(), *mat)
         })
 }
 
@@ -547,7 +661,7 @@ fn refresh(
             &Transform,
             &MaterialResistance,
             Option<&ResourceNode>,
-            Has<Golem>,
+            Option<&Enemy>,
         ),
         Without<Player>,
     >,
@@ -629,9 +743,10 @@ fn refresh(
     for (pt, mut text) in &mut texts.p1() {
         text.0 = match pt.0 {
             Selection::Module(k) => {
-                format!("{:<5} {}  x{}", k.glyph(), k.name(), pack.module_count(k))
+                format!("{:<4} {}  x{}", k.glyph(), info::module(k).short, pack.module_count(k))
             }
-            Selection::Erase => "ERASE  (return module to pack)".into(),
+            Selection::Erase => "ERASE  (back to pack)".into(),
+            Selection::Rotate => "ROTATE  (tap a cell)".into(),
         };
     }
     // Fabrication affordability.
@@ -649,7 +764,7 @@ fn refresh(
             .iter()
             .map(|(res, n)| format!("{n} {}", res.name()))
             .collect();
-        text.0 = format!("{}  [{}]", r.item.name(), cost.join(", "));
+        text.0 = format!("{}\n{}", info::craftable(r.item).short, cost.join(" + "));
         color.0 = if pack.stock.can_afford(r.cost) {
             TEXT
         } else {

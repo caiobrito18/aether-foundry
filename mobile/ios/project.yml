@@ -1,0 +1,45 @@
+# XcodeGen spec for the iOS app shell (`brew install xcodegen`).
+# scripts/build-ios.sh builds the Rust static library first, then runs
+# `xcodegen generate` here (RUST_LIB_DIR points at the built .a).
+name: AetherFoundry
+options:
+  bundleIdPrefix: com.aetherfoundry
+  deploymentTarget:
+    iOS: "15.0"
+targets:
+  AetherFoundry:
+    type: application
+    platform: iOS
+    sources:
+      - main.m
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: Aether-Foundry
+        CFBundleShortVersionString: "0.2.0"
+        CFBundleVersion: "1"
+        # An (empty) launch screen makes iOS give the app the full native resolution.
+        UILaunchScreen: {}
+        UIRequiresFullScreen: true
+        UIStatusBarHidden: true
+        UIViewControllerBasedStatusBarAppearance: false
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.aetherfoundry.game
+        TARGETED_DEVICE_FAMILY: "1,2"
+        LIBRARY_SEARCH_PATHS: ${RUST_LIB_DIR}
+        OTHER_LDFLAGS: >-
+          -laether_foundry_mobile -lc++
+          -framework UIKit -framework Metal -framework QuartzCore
+          -framework CoreGraphics -framework Foundation -framework Security
+          -framework GameController -framework AudioToolbox
+        DEAD_CODE_STRIPPING: YES
+        # Set DEVELOPMENT_TEAM (env) for device builds; simulator builds need no signing.
+        DEVELOPMENT_TEAM: ${DEVELOPMENT_TEAM}
+        CODE_SIGN_STYLE: Automatic

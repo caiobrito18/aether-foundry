@@ -1,6 +1,7 @@
 //! The 512 x 512 m clearing: camp beacon, nodes, regrowth, camera.
 
-pub mod golem;
+pub mod chunks;
+pub mod enemy;
 pub mod pickups;
 pub mod player;
 
@@ -11,7 +12,8 @@ use bevy::prelude::*;
 
 use crate::{Layer, m};
 
-pub const CLEARING_HALF_M: f32 = 256.0;
+/// The world is walled at +/- this (metres); see `core::worldgen`.
+pub const WORLD_HALF_M: f32 = aether_foundry::core::worldgen::WORLD_HALF_M;
 pub const BEACON_HEAL_RADIUS_M: f32 = 7.0;
 pub const BEACON_HEAL_PER_SEC: f32 = 12.0;
 
@@ -54,7 +56,8 @@ impl Plugin for WorldPlugin {
     fn build(&self, app: &mut App) {
         app.add_plugins((
             player::PlayerPlugin,
-            golem::GolemPlugin,
+            enemy::EnemyPlugin,
+            chunks::ChunkPlugin,
             pickups::PickupsPlugin,
         ))
         .add_systems(Startup, (spawn_camera, spawn_clearing))
@@ -79,6 +82,7 @@ pub fn node_radius_m(kind: NodeKind) -> f32 {
         NodeKind::LooseBranch => 0.7,
         NodeKind::TimberTree => 1.5,
         NodeKind::IronVein => 1.9,
+        NodeKind::AetherCrystal => 1.7,
     }
 }
 
@@ -106,17 +110,19 @@ pub fn spawn_node(commands: &mut Commands, kind: NodeKind, pos_m: Vec2) -> Entit
     e.id()
 }
 
-fn spawn_boulder(commands: &mut Commands, pos_m: Vec2, radius_m: f32) {
-    commands.spawn((
-        Boulder { radius_m },
-        Transform::from_translation((pos_m * crate::PX_PER_M).extend(0.9)),
-        RigidBody::Static,
-        Collider::circle(m(radius_m)),
-        CollisionLayers::new(
-            Layer::Node,
-            [Layer::Player, Layer::Enemy, Layer::Projectile],
-        ),
-    ));
+pub fn spawn_boulder(commands: &mut Commands, pos_m: Vec2, radius_m: f32) -> Entity {
+    commands
+        .spawn((
+            Boulder { radius_m },
+            Transform::from_translation((pos_m * crate::PX_PER_M).extend(0.9)),
+            RigidBody::Static,
+            Collider::circle(m(radius_m)),
+            CollisionLayers::new(
+                Layer::Node,
+                [Layer::Player, Layer::Enemy, Layer::Projectile],
+            ),
+        ))
+        .id()
 }
 
 /// Hand-placed layout (metres). Camp at the origin; timber to the west, an iron
@@ -131,75 +137,22 @@ fn spawn_clearing(mut commands: Commands) {
         CollisionLayers::new(Layer::Structure, [Layer::Player, Layer::Enemy]),
     ));
 
-    const BRANCHES: [(f32, f32); 12] = [
-        (9.0, 3.0),
-        (7.0, -8.0),
-        (-6.0, 9.0),
-        (-10.0, -4.0),
-        (12.0, 10.0),
-        (3.0, 13.0),
-        (-13.0, 7.0),
-        (-4.0, -12.0),
-        (14.0, -3.0),
-        (10.0, -12.0),
-        (-12.0, -11.0),
-        (0.0, -15.0),
-    ];
-    for (x, y) in BRANCHES {
+    use aether_foundry::core::worldgen::origin;
+    for (x, y) in origin::BRANCHES {
         spawn_node(&mut commands, NodeKind::LooseBranch, Vec2::new(x, y));
     }
-
-    const TREES: [(f32, f32); 14] = [
-        (-34.0, 8.0),
-        (-38.0, 16.0),
-        (-42.0, 2.0),
-        (-46.0, 12.0),
-        (-30.0, 20.0),
-        (-50.0, 22.0),
-        (-36.0, -6.0),
-        (-54.0, 4.0),
-        (-44.0, -10.0),
-        (-58.0, 14.0),
-        (-28.0, -2.0),
-        (-40.0, 28.0),
-        (-62.0, -2.0),
-        (-52.0, -16.0),
-    ];
-    for (x, y) in TREES {
+    for (x, y) in origin::TREES {
         spawn_node(&mut commands, NodeKind::TimberTree, Vec2::new(x, y));
     }
-
-    const VEINS: [(f32, f32); 8] = [
-        (40.0, -4.0),
-        (46.0, 6.0),
-        (52.0, -10.0),
-        (44.0, -18.0),
-        (58.0, 2.0),
-        (62.0, -16.0),
-        (50.0, 16.0),
-        (66.0, 8.0),
-    ];
-    for (x, y) in VEINS {
+    for (x, y) in origin::VEINS {
         spawn_node(&mut commands, NodeKind::IronVein, Vec2::new(x, y));
     }
-
-    const BOULDERS: [(f32, f32, f32); 9] = [
-        (20.0, 22.0, 3.0),
-        (24.0, -26.0, 2.5),
-        (-22.0, -30.0, 3.5),
-        (-20.0, 34.0, 2.0),
-        (34.0, 30.0, 4.0),
-        (78.0, -32.0, 3.0),
-        (-70.0, 40.0, 4.5),
-        (0.0, 48.0, 3.0),
-        (88.0, 22.0, 2.5),
-    ];
-    for (x, y, r) in BOULDERS {
+    for (x, y, r) in origin::BOULDERS {
         spawn_boulder(&mut commands, Vec2::new(x, y), r);
     }
 
-    // Boundary of the clearing.
-    let half = m(CLEARING_HALF_M);
+    // Boundary of the world (the clearing itself is open now).
+    let half = m(WORLD_HALF_M);
     let t = m(4.0);
     for (c, s) in [
         (

@@ -52,11 +52,20 @@ fn spawn_player(mut commands: Commands) {
         LockedAxes::ROTATION_LOCKED,
         // Heavy relative to golems' shove, light enough for blast knockback to read.
         Mass(80.0),
-        CollisionLayers::new(Layer::Player, [Layer::Node, Layer::Enemy, Layer::Structure]),
+        CollisionLayers::new(
+            Layer::Player,
+            [
+                Layer::Node,
+                Layer::Enemy,
+                Layer::Structure,
+                Layer::EnemyProjectile,
+            ],
+        ),
     ));
 }
 
 fn aim(
+    touch: Res<crate::ui::touch::TouchIntent>,
     scripted: Option<Res<crate::smoke::Scripted>>,
     window: Single<&Window>,
     camera: Single<(&Camera, &GlobalTransform), With<MainCamera>>,
@@ -67,6 +76,14 @@ fn aim(
     }
     let (camera, cam_tf) = *camera;
     let (ref mut p, tf) = *player;
+    if touch.active {
+        // The aim stick steers; released, the last aim holds.
+        if let Some(dir) = touch.aim_world {
+            p.aim = dir;
+            p.cursor_world = tf.translation.truncate() + dir * m(6.0);
+        }
+        return;
+    }
     if let Some(cursor) = window.cursor_position()
         && let Ok(world) = camera.viewport_to_world_2d(cam_tf, cursor)
     {
@@ -105,6 +122,7 @@ pub fn equip_next(player: &mut Player, carried: impl Iterator<Item = Entity>) {
 
 fn movement(
     keys: Res<ButtonInput<KeyCode>>,
+    touch: Res<crate::ui::touch::TouchIntent>,
     basis: Res<crate::view::ViewBasis>,
     mut q: Single<&mut LinearVelocity, With<Player>>,
 ) {
@@ -121,8 +139,14 @@ fn movement(
     if keys.pressed(KeyCode::KeyD) {
         dir.x += 1.0;
     }
-    // WASD is screen-relative: W walks up the screen in either view.
-    let target = basis.screen_to_world(dir).normalize_or_zero() * m(MOVE_SPEED_M);
+    // WASD is screen-relative: W walks up the screen in either view. The
+    // touch stick is analog (partial push = slower walk).
+    let stick = touch.moving;
+    let target = if stick.length_squared() > 0.0025 {
+        basis.screen_to_world(stick).normalize_or_zero() * stick.length().min(1.0) * m(MOVE_SPEED_M)
+    } else {
+        basis.screen_to_world(dir).normalize_or_zero() * m(MOVE_SPEED_M)
+    };
     // Ease toward the target so knockback impulses still carry.
     q.0 = q.0.lerp(target, 0.2);
 }

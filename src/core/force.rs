@@ -193,6 +193,21 @@ impl MaterialResistance {
         }
     }
 
+    /// Classify against an explicit armor value (directional plating).
+    pub fn classify_with_armor(&self, force: &ForceVector, armor: f32) -> HitOutcome {
+        Self { armor, ..*self }.classify(force)
+    }
+
+    /// Resolve a hit where this hit's armor differs from the base (e.g. a
+    /// Warden's front plate vs its rear).
+    pub fn apply_hit_with_armor(&mut self, force: &ForceVector, armor: f32) -> HitReport {
+        let base = self.armor;
+        self.armor = armor;
+        let r = self.apply_hit(force);
+        self.armor = base;
+        r
+    }
+
     /// Resolve one hit: deflect, or deal full damage.
     pub fn apply_hit(&mut self, force: &ForceVector) -> HitReport {
         let outcome = self.classify(force);

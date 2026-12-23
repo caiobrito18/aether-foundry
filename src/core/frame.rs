@@ -185,6 +185,7 @@ mod tests {
                 force: ForceVector::new(10.0, 0.0, 0.0, 0.0),
                 pressure: 1.0,
                 cell: (0, 0),
+                delivery: Default::default(),
             }],
             net_chassis_damage: net,
             ..Default::default()

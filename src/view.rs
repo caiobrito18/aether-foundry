@@ -92,16 +92,31 @@ pub struct VisualRoot;
 #[derive(Component)]
 pub struct Pulse(pub f32);
 
+/// For billboards nested deeper than one level (decorative props parented to
+/// a chunk): where the thing touches the ground in world space, and the world
+/// z of the root's parent, so depth sorting still uses the true foot position.
+#[derive(Component, Clone, Copy)]
+pub struct Anchor {
+    pub ground: Vec2,
+    pub parent_z: f32,
+}
+
 /// A shape that fades when the player stands behind its owner.
-#[derive(Component)]
+#[derive(Component, Clone, Copy)]
 pub struct Occluder {
     pub owner: Entity,
     pub alpha: f32,
 }
 
-/// Billboards are sorted into this z band by screen height.
+/// Billboards are sorted into this z band by screen height *relative to the
+/// camera* (absolute height would clamp, and stop sorting, far from camp).
+/// Intra-entity layers stay under ~0.03, i.e. a few screen px of depth.
 const DEPTH_BASE: f32 = 5.0;
-const DEPTH_PER_PX: f32 = 0.002;
+const DEPTH_PER_PX: f32 = 0.01;
+const DEPTH_MIN: f32 = 1.0;
+const DEPTH_MAX: f32 = 9.0;
+/// Canopies fade to this fraction of their alpha (art spec: 0.35).
+const CANOPY_FADE: f32 = 0.35;
 
 pub struct ViewPlugin;
 
@@ -141,18 +156,25 @@ fn animate_basis(time: Res<Time>, mut basis: ResMut<ViewBasis>) {
     }
 }
 
+/// The zooms above are tuned for a 900 px tall window; other heights (phones
+/// are ~400 logical px tall) keep the same amount of world on screen.
+const DESIGN_HEIGHT: f32 = 900.0;
+
 fn apply_camera(
     basis: Res<ViewBasis>,
+    window: Option<Single<&Window, With<bevy::window::PrimaryWindow>>>,
     mut cam: Single<(&mut Transform, &mut Projection), With<MainCamera>>,
 ) {
     let (ref mut tf, ref mut projection) = *cam;
     // The view matrix is the inverse of this: world rotates by -angle, then y squashes.
     tf.rotation = Quat::from_rotation_z(basis.angle);
     tf.scale = Vec3::new(1.0, 1.0 / basis.squash, 1.0);
+    let fit = window.map_or(1.0, |w| DESIGN_HEIGHT / w.height().max(1.0));
+    let zoom = basis.zoom * fit;
     if let Projection::Orthographic(ortho) = &mut **projection
-        && (ortho.scale - basis.zoom).abs() > 1e-5
+        && (ortho.scale - zoom).abs() > 1e-5
     {
-        ortho.scale = basis.zoom;
+        ortho.scale = zoom;
     }
 }
 
@@ -167,22 +189,36 @@ fn pulses(mut commands: Commands, time: Res<Time>, mut q: Query<(Entity, &mut Pu
 
 /// Counter-rotate/scale every visual root (cancelling its parent's own
 /// rotation too) and sort it by screen height: lower on screen = in front.
+/// Writes only when something changed, so static props don't re-propagate.
 fn billboards(
     basis: Res<ViewBasis>,
+    cam: Single<&Transform, (With<MainCamera>, Without<VisualRoot>)>,
     parents: Query<(&Transform, Option<&Pulse>), Without<VisualRoot>>,
-    mut roots: Query<(&ChildOf, &mut Transform), With<VisualRoot>>,
+    mut roots: Query<(&ChildOf, &mut Transform, Option<&Anchor>), With<VisualRoot>>,
 ) {
     let (rot, scale) = basis.billboard();
-    for (child_of, mut tf) in &mut roots {
+    let cam_y = basis.world_to_screen(cam.translation.truncate()).y;
+    for (child_of, mut tf, anchor) in &mut roots {
         let Ok((ptf, pulse)) = parents.get(child_of.parent()) else {
             continue;
         };
         let pop = pulse.map_or(1.0, |p| 1.0 + 0.18 * (p.0 / 0.12).max(0.0));
-        tf.rotation = ptf.rotation.inverse() * rot;
-        tf.scale = scale * pop;
-        let screen_y = basis.world_to_screen(ptf.translation.truncate()).y;
-        let z = (DEPTH_BASE - screen_y * DEPTH_PER_PX).clamp(1.5, 9.5);
-        tf.translation.z = z - ptf.translation.z;
+        let (ground, parent_z) = anchor.map_or((ptf.translation.truncate(), ptf.translation.z), |a| {
+            (a.ground, a.parent_z)
+        });
+        let screen_y = basis.world_to_screen(ground).y - cam_y;
+        let z = (DEPTH_BASE - screen_y * DEPTH_PER_PX).clamp(DEPTH_MIN, DEPTH_MAX);
+        let want_rot = ptf.rotation.inverse() * rot;
+        let want_scale = scale * pop;
+        let want_z = z - parent_z;
+        if tf.rotation != want_rot
+            || tf.scale != want_scale
+            || (tf.translation.z - want_z).abs() > 1e-5
+        {
+            tf.rotation = want_rot;
+            tf.scale = want_scale;
+            tf.translation.z = want_z;
+        }
     }
 }
 
@@ -203,8 +239,8 @@ fn occlusion(
         };
         let o = basis.world_to_screen(otf.translation.truncate());
         // Owner's foot is lower on screen (in front) and the player is within its canopy.
-        let behind = p.y > o.y && p.y - o.y < m(3.6) && (p.x - o.x).abs() < m(1.9);
-        let target = if behind { occ.alpha * 0.3 } else { occ.alpha };
+        let behind = p.y > o.y && p.y - o.y < m(6.4) && (p.x - o.x).abs() < m(2.8);
+        let target = if behind { occ.alpha * CANOPY_FADE } else { occ.alpha };
         if let Some(mut mat) = mats.get_mut(&mat.0) {
             let a = mat.color.alpha();
             if (a - target).abs() > 0.005 {

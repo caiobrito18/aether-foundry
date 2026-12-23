@@ -6,7 +6,7 @@ the same `CompiledTool`, and fires through the same `FireTool` pipeline.
 
 ```
 cargo run                         # play
-cargo test --lib                  # pure-rules test suite (38 tests, includes the whole 15-minute loop)
+cargo test --lib                  # pure-rules test suite (60 tests, includes the whole 15-minute loop)
 AETHER_SMOKE=out cargo run        # scripted end-to-end run of the loop in the real game:
                                   # screenshots + out/results.txt, exit code 0 only if every check passes
 ```
@@ -31,10 +31,39 @@ Reference wirings for every beat are in `src/core/rigs.rs`. Each beat has a unit
 | WASD / mouse | Move / aim |
 | LMB | Fire the frame in hand (or punch, bare-handed) |
 | Tab or E | Workbench: edits the frame in hand, or the extractor you stand at. **The world does not pause.** |
-| Workbench | Pick from the palette. L-click a cell to place or clear, R-click to rotate (R-click an empty cell turns the placement facing). Fabrication and extractor deployment are one-click buttons. |
+| Workbench | Pick from the palette. L-click a cell to place or clear, R-click to rotate (R-click an empty cell turns the placement facing), or pick the ROTATE tool and click. Hover anything for a tooltip. Mouse wheel / drag scrolls on small screens. |
 | Q | Next carried frame / bare hands |
 | F | Collect an extractor's hopper |
 | F1 | Toggle isometric 2.5D view / classic top-down view |
+| F2 | Cycle the tech style (steampunk / magipunk / cyberpunk / chempunk) - preview until tech paths land |
+| Esc / Back / II button | Close the workbench, otherwise pause. The pause menu freezes the world and holds the settings. |
+
+### Touch (phones, tablets, touchscreens)
+
+Touch controls turn on automatically on Android/iOS and on desktop once a touchscreen is used (Settings > Touch
+controls: Auto / On / Off; with **On** on a desktop the mouse emulates a finger, for testing).
+
+| Control | Action |
+|---|---|
+| Left stick (floating: appears where the thumb lands) | Move (analog) |
+| Right stick | Aim; push past the red ring to fire. Aim assist (Settings) snaps to the nearest enemy/node near the stick direction. |
+| BUILD / SWAP / GRAB / VIEW | Workbench / next frame / collect hopper / camera view (same as Tab / Q / F / F1) |
+| II | Pause menu |
+| Workbench | Tap a module, tap a cell. The ROTATE tool replaces right-click. Press and hold to read a tooltip. Drag to scroll. |
+
+### Pause menu and accessibility
+
+- **Everything is reachable without a mouse:** Up/Down, W/S or Tab to move, Enter/Space to choose, Left/Right to change a setting, Esc to resume.
+- **Readable focus:** the focused button gets a high-contrast ring, and buttons are large targets.
+- **Screen readers:** buttons carry AccessKit labels.
+- **Settings:**
+  - touch controls
+  - stick layout (left-handed swap)
+  - aim assist
+  - interface size (85-150% on top of automatic screen fit)
+  - screen shake on/off (reduce motion)
+
+Settings last for the session.
 
 Standing in the camp beacon's ring heals you. Being knocked out sends you back to camp with gear intact.
 
@@ -70,20 +99,63 @@ physics, AI, beams and rules stay on a flat 2D plane. Only presentation differs:
 (85) already clears Iron's 65 floor. What deflects in step 3 are genuinely weak shots, like a bare core (50).
 The scripted run checks exactly that.
 
+## Beyond the clearing
+
+Expanding the world keeps both core invariants intact: **zero grid traversal during firing**, and **`src/core` stays pure**.
+
+**Delivery modules.** Four new pass-through modules (all in `src/core`) bake a flat `DeliverySpec` onto each compiled shot. Firing and hit resolution only *read* it:
+
+| Module | Behaviour | Pressure tax | Cost |
+|---|---|---|---|
+| Blast Charge | +2.5 m area blast on impact (falloff to 50%) | +6 | 3 Iron, 1 Charcoal |
+| Chain Coil | Jumps to the nearest unhit target within 8 m (80% force per jump) | +5 | 2 Iron, 2 Crystal |
+| Ricochet Plate | +2 bounces off terrain and off targets that deflect | +3 | 3 Iron |
+| Fragment Head | Bursts into 3 child rounds (50% force) on impact | +7 | 2 Iron, 2 Crystal |
+
+- **Merging and caps.** Convergent packets sum their counts and take the max radius. Caps are 6 bounces, 4 chains, 6 fragments and an 8 m blast.
+- **Recursion guard.** Fragments carry `generation + 1`, never chain, and split one fewer, up to `MAX_GENERATION = 2`. One Fragment Head therefore yields at most 9 rounds.
+- **Lockout cost.** Stacking chain + split + blast on a regulated frame triggers a lockout unless you add a Regulator.
+- **One hit resolver.** `resolve_hits` is a bounded work queue. Splash and chain hits re-enter the same queue, so they obey hardness floors and vaporization ceilings like direct hits: sloppy explosive mining slags a whole cluster. Splash never re-triggers chain, split or blast, chains carry an already-hit list, and every distance is measured on the flat physics plane. Only the rendered arcs and blasts are lifted to body height.
+
+**Procedural world.** The world is 64 m chunks out to ±1024 m.
+- **Origin:** chunks within 160 m are the hand-placed clearing and are never generated, so the bootstrap and the scripted run never change.
+- **Mid ring:** timber groves, iron veins, golem patrols and mite packs.
+- **Outer ring** (beyond 520 m): Aether Crystal (floor 160, which needs about 175 force), Shield Wardens, mites and sappers.
+
+Plans are a pure function of `(seed, chunk)`. A 5×5 window streams around the player in `FixedUpdate`, two chunks per tick. Every deployed extractor's chunk stays loaded, and roaming enemies are culled by where they currently stand.
+
+**Enemies.**
+
+| Enemy | Armor | Behaviour | Forces |
+|---|---|---|---|
+| Scrap-Golem | 60 | slow melee, raids machines | amplified single-target / volatile burst |
+| Swarm Mite | 12, 18 HP | fast flanking packs | AoE, chain, fragments |
+| Shield Warden | 140 front / 20 rear | turns slowly to face you | ricochet or flanking |
+| Volatile Sapper | 8 | rushes machines; its death is a blast that chain-reacts | precision shots, spacing |
+| Resonance Stalker | 30 | kites at 14–22 m and shoots | long beams, chains; raid #3+ only |
+
+Raids escalate. The first is exactly two golems (the MVP loop relies on that), the second adds mites, and later ones add sappers and a stalker.
+
 ## Architecture
 
 ```
 src/core/      pure rules: no bevy_render / bevy_ui / avian2d (enforced by a test)
   force.rs       ForceVector, MaterialResistance, HitOutcome
-  grid.rs        ChassisGrid, 8 module types, evaluate_grid -> CompiledTool
+  grid.rs        ChassisGrid, 12 module types, evaluate_grid -> CompiledTool (+ DeliverySpec per shot)
+  delivery.rs    AoE / chain / ricochet / split payloads: merge, caps, recursion guard, targeting math
   frame.rs       FrameState: lockout, self-damage, volatile boost, detonation
   telemetry.rs   status badges: DEFLECT, OPTIMAL YIELD, OVERKILL SLAG, LOCKOUT RISK, DETONATION CRITICAL
   economy.rs     resources, recipes, nodes, golem and automation constants
+  bestiary.rs    five enemy archetypes, Warden front/rear armor, escalating raid waves
+  worldgen.rs    64 m chunks, biome rings, deterministic chunk plans, streaming window, origin layout
   rigs.rs, loop_tests.rs
-src/world/     clearing layout, player, golems + resonance raids, pack + pickups
+src/world/     origin clearing, chunk streaming, player, enemies + resonance raids, pack + pickups
 src/combat/    compile_tools (Changed<ChassisGrid>), FireTool pipeline, beams, CCD projectiles,
                the single Hit resolution path, detonation, extractor timers
-src/ui/        non-pausing Display::Grid workbench + telemetry strip, click-through HUD
+src/ui/        non-pausing Display::Grid workbench + telemetry strip, click-through HUD,
+               tooltips (info.rs), touch sticks/buttons (touch.rs), pause menu + settings (pause.rs)
+src/lib.rs     the whole game as a library: `run()` is shared by desktop (src/main.rs) and mobile
+mobile/        #[bevy_main] cdylib/staticlib for Android (cargo-apk) and iOS (XcodeGen shell in mobile/ios)
 src/fx.rs      procedural vector art, bloom, particles, shockwaves, camera shake
 src/view.rs    isometric 2.5D projection: camera basis, billboards, depth sort, canopy fade
 src/smoke.rs   scripted verification run (drives the real UI with its own picking pointer)
@@ -114,6 +186,42 @@ installer and no VC++ redistributable, because the CRT is statically linked (`.c
 executables. The script detects this and explains what to do. Exclude `target\` in the antivirus, or build via CI.
 Code-sign before shipping widely.
 
+## Building for Android and iOS
+
+The game is a library (`src/lib.rs`); `mobile/` is a thin `#[bevy_main]` crate that Android loads as a cdylib
+(NativeActivity, so no Java/Gradle project) and iOS links as a staticlib.
+
+**Android** (Windows, macOS or Linux):
+
+```
+.\scripts\build-android.ps1                 # debug APK   (Windows)
+.\scripts\build-android.ps1 -Release        # optimized APK
+.\scripts\build-android.ps1 -Install -Run   # + adb install and launch on a USB-debugging device
+scripts/build-android.sh --release --run    # macOS / Linux
+```
+
+- **Needs:**
+  - the Android SDK and NDK (Android Studio > SDK Manager > "NDK (Side by side)")
+  - a JDK 17+, used for `keytool` (the script finds it)
+  - rustup; the script adds the `aarch64-linux-android` target and installs `cargo-apk` if missing.
+- **Output:** `target/<debug|release>/apk/AetherFoundry.apk` (arm64, landscape, fullscreen, min Android 8.0 / API 26).
+- **Release signing:** set `AETHER_KEYSTORE` and `AETHER_KEYSTORE_PASSWORD`. Without them, the debug keystore is used (fine for sideloading, not for the Play Store). The Play Store wants an AAB from a Gradle project, which is the next step when publishing.
+- **Logs:** `adb logcat -s RustStdoutStderr bevy`.
+
+**iOS** (macOS with Xcode only):
+
+```
+brew install xcodegen
+scripts/build-ios.sh --sim                              # Apple-silicon simulator, unsigned
+DEVELOPMENT_TEAM=ABCDE12345 scripts/build-ios.sh        # device build, signed with your team
+```
+
+The script builds the Rust static library, generates `mobile/ios/AetherFoundry.xcodeproj` from `project.yml`, and runs
+`xcodebuild`. `main.m` just calls the Rust entry point.
+
+**Preview the phone layout on desktop:** `AETHER_WINDOW=872x392 cargo run`, then set touch controls to On in the
+pause menu. `AETHER_CONTACT=<dir>` also renders `scene_touch.png` and `scene_pause.png`.
+
 ## Timeline
 
 | Date | Milestone | Where |
@@ -127,6 +235,8 @@ Code-sign before shipping widely.
 | 2026-12-16 | **MVP rebuild, Phases 2–4.** Hand-placed 512 m clearing, Scrap-Golems, the shared `FireTool` pipeline for handhelds and the Automated Extractor, single hit-resolution path, catastrophic detonation with module pickups, non-pausing `Display::Grid` workbench, click-through HUD; `AETHER_SMOKE` scripted run of the whole loop (23 checks) driving the real UI. | `101ec36` |
 | 2026-12-17 | **Published** to GitHub: `master` (snapshot) and `mvp-spec-rebuild`. | — |
 | 2026-12-17 | **Isometric 2.5D view.** 45° squashed camera, upright billboard art with height, screen-depth sorting, canopy fade, screen-relative WASD, F1 toggle to top-down; scripted run extended to 24 checks. | `iso-view` |
+
+| 2026-12-23 | **Beyond the clearing.** Delivery modules (AoE, chain, ricochet, split) compiled into `DeliverySpec`, with one queue-based hit resolver; deterministic chunked worldgen with mid and outer rings; Aether Crystal; four new enemies (mites, Warden, sapper, stalker) with escalating raids; scripted run extended to 35 checks and hardened against a minimized window. | `delivery-worldgen-enemies` |
 
 The original, broader prototype (refinery, replicator, six machine types, different rules) remains available at
 commit `00edd71` on `master`.

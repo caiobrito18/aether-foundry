@@ -34,10 +34,11 @@ use crate::ui::{
     Cell, FabButton, PaletteButton, PointerOverUi, Selection, deploy_extractor, fabricate,
 };
 use crate::world::ResourceNode;
-use crate::world::golem::{Golem, Resonance, spawn_golem};
+use crate::world::enemy::{Enemy, Resonance, spawn_enemy};
 use crate::world::pickups::{ModulePickup, Pack};
 use crate::world::player::Player;
 use crate::{GameSet, m};
+use aether_foundry::core::bestiary::EnemyKind;
 
 /// Present while a script steers the player (disables mouse aim).
 #[derive(Resource)]
@@ -107,7 +108,13 @@ struct Script {
     blast_at: Vec2,
     finished: bool,
     cursor: Vec2,
+    flag_min: bool,
+    /// Frames to wait after a restore before acting again.
+    settle: u32,
+    /// A minimize interrupted the click in progress: don't score it.
+    disturbed: bool,
     raid_seen: bool,
+    extra: Vec<Entity>,
 }
 
 impl Script {
@@ -132,7 +139,11 @@ impl Script {
             blast_at: Vec2::ZERO,
             finished: false,
             cursor: Vec2::ZERO,
+            flag_min: false,
+            settle: 0,
+            disturbed: false,
             raid_seen: false,
+            extra: vec![],
         }
     }
 
@@ -255,6 +266,80 @@ fn fab(world: &mut World, item: Craftable) -> Result<String, String> {
     world.get_mut::<Player>(pe).unwrap().equipped = tmp.equipped;
     world.insert_resource(pack);
     result
+}
+
+/// Make sure the pack holds `n` of `kind`, fabricating the shortfall.
+fn ensure_modules(world: &mut World, kind: ModuleKind, n: u32) -> Result<(), String> {
+    while modules(world, kind) < n {
+        fab(world, Craftable::Module(kind)).map_err(|e| format!("{}: {e}", kind.name()))?;
+    }
+    Ok(())
+}
+
+fn delivery_stats(world: &World) -> (u64, u64, u64, u64, u64) {
+    let d = world.resource::<crate::combat::DeliveryStats>();
+    (
+        d.aoe_hits,
+        d.chain_jumps,
+        d.ricochets,
+        d.splits,
+        d.fragments,
+    )
+}
+
+fn spawn_kind(world: &mut World, kind: EnemyKind, pos: Vec2) -> Entity {
+    let mut q = CommandQueue::default();
+    let e = spawn_enemy(&mut Commands::new(&mut q, world), kind, pos, None);
+    q.apply(world);
+    e
+}
+
+fn chunk_members(
+    world: &mut World,
+) -> Vec<(
+    Entity,
+    aether_foundry::core::worldgen::ChunkCoord,
+    bool,
+    bool,
+)> {
+    let mut q = world.query::<(
+        Entity,
+        &crate::world::chunks::ChunkMember,
+        Has<ResourceNode>,
+        Has<Enemy>,
+    )>();
+    q.iter(world).map(|(e, c, n, en)| (e, c.0, n, en)).collect()
+}
+
+fn player_chunk(world: &mut World) -> aether_foundry::core::worldgen::ChunkCoord {
+    let p = player_pos(world) / crate::PX_PER_M;
+    aether_foundry::core::worldgen::ChunkCoord::of((p.x, p.y))
+}
+
+/// Pull the trigger exactly once (press one frame, release the next), after
+/// `delay` seconds and once any lockout has cleared. Returns true when done.
+fn fire_once(world: &mut World, s: &mut Script, tool: Entity, delay: f32) -> bool {
+    // A one-frame press is dropped if the trigger is still cooling down or the
+    // frame is locked out, so wait for both to clear before pulling.
+    let locked = world
+        .get::<FrameState>(tool)
+        .is_some_and(|f| f.lockout > 0.0);
+    let pe = player_e(world);
+    let cooling = world.get::<Player>(pe).is_some_and(|p| p.cooldown > 0.0);
+    match s.count {
+        0 if s.timer > delay && !locked && !cooling => {
+            hold_fire(world, true);
+            s.count = 1;
+            false
+        }
+        1 => {
+            hold_fire(world, false);
+            s.count = 2;
+            s.timer = 0.0;
+            true
+        }
+        _ => s.count >= 2,
+    }
 }
 
 /// Swap a tool's wiring for `rig`, moving modules between grid and pack.
@@ -399,13 +484,19 @@ fn apply(world: &mut World, s: &mut Script, act: Act) {
             }
             pointer(world, s, PointerAction::Release(pointer_button(button)));
         }
-        Act::MarkPulls => s.mark_u = world.resource::<crate::combat::PlayerPulls>().0,
+        Act::MarkPulls => {
+            s.mark_u = world.resource::<crate::combat::PlayerPulls>().0;
+            s.disturbed = false;
+        }
         Act::Key(k) => world.resource_mut::<ButtonInput<KeyCode>>().press(k),
         Act::KeyUp(k) => world.resource_mut::<ButtonInput<KeyCode>>().release(k),
         Act::Wait(n) => {
             if n > 1 {
                 s.queue.push_front(Act::Wait(n - 1));
             }
+        }
+        Act::AssertBlocked if s.disturbed => {
+            info!("smoke: click interrupted by a minimized window - not scored");
         }
         Act::AssertBlocked => {
             let over = world.resource::<PointerOverUi>().0;
@@ -414,6 +505,16 @@ fn apply(world: &mut World, s: &mut Script, act: Act) {
                 .pressed(MouseButton::Left);
             let fired = world.resource::<crate::combat::PlayerPulls>().0 - s.mark_u;
             let ok = over && held && fired == 0;
+            if !ok && !s.flag2 {
+                let wb_open = world.resource::<crate::ui::Workbench>().open;
+                let (focused, scale, size) = world
+                    .query_filtered::<&Window, With<PrimaryWindow>>()
+                    .single(world)
+                    .map(|w| (w.focused, w.scale_factor(), w.resolution.size()))
+                    .unwrap_or_default();
+                let hovers: usize = world.resource::<bevy::picking::hover::HoverMap>().get(&SCRIPT_POINTER).map_or(0, |m| m.len());
+                info!("smoke: diagui wb_open={wb_open} focused={focused} scale={scale} size={size:?} cursor={:?} script_pointer_hovers={hovers}", s.cursor);
+            }
             if !s.flag2 {
                 s.flag2 = true;
                 s.check(
@@ -455,6 +556,28 @@ fn harvest(world: &mut World, s: &mut Script, kind: NodeKind, standoff_m: f32) -
 fn drive(world: &mut World) {
     let mut s = world.remove_resource::<Script>().unwrap();
     if s.finished {
+        world.insert_resource(s);
+        return;
+    }
+    // A minimized window has no layout (0x0): UI can't be hovered and
+    // screenshots come out empty. Restore it and pause the script until it's back.
+    if let Ok(mut w) = world.query_filtered::<&mut Window, With<PrimaryWindow>>().single_mut(world)
+        && w.resolution.width() < 1.0
+    {
+        w.set_minimized(false);
+        if !s.flag_min {
+            s.flag_min = true;
+            info!("smoke: window minimized - restoring and pausing the script");
+        }
+        s.settle = 10;
+        s.disturbed = true;
+        world.insert_resource(s);
+        return;
+    }
+    s.flag_min = false;
+    if s.settle > 0 {
+        // Let layout and hover state rebuild after a restore.
+        s.settle -= 1;
         world.insert_resource(s);
         return;
     }
@@ -526,13 +649,15 @@ fn stage(world: &mut World, s: &mut Script, _game_t: f32) -> Flow {
 
         // 2. Open the workbench (Tab) and let the layout settle.
         2 => {
-            s.queue.extend([
-                Act::Key(KeyCode::Tab),
-                Act::Wait(1),
-                Act::KeyUp(KeyCode::Tab),
-                Act::Wait(4),
-            ]);
-            Flow::Next
+            if world.resource::<crate::ui::Workbench>().open {
+                s.queue.push_back(Act::Wait(4));
+                return Flow::Next;
+            }
+            // Press Tab (again, if a stray key or focus change undid it).
+            if s.frames % 20 == 1 {
+                s.queue.extend([Act::Key(KeyCode::Tab), Act::Wait(1), Act::KeyUp(KeyCode::Tab), Act::Wait(2)]);
+            }
+            Flow::Stay
         }
 
         // 3. Click the fabrication buttons for the starter kit.
@@ -850,8 +975,9 @@ fn stage(world: &mut World, s: &mut Script, _game_t: f32) -> Flow {
                 let spot = Vec2::new(m(-10.0), m(70.0));
                 teleport(world, spot);
                 let mut q = CommandQueue::default();
-                let g = spawn_golem(
+                let g = spawn_enemy(
                     &mut Commands::new(&mut q, world),
+                    EnemyKind::ScrapGolem,
                     spot + Vec2::X * m(8.0),
                     None,
                 );
@@ -1011,7 +1137,7 @@ fn stage(world: &mut World, s: &mut Script, _game_t: f32) -> Flow {
                 let r = world.resource::<Resonance>();
                 let (lvl, src) = (r.level, r.source);
                 let golems: Vec<String> = world
-                    .query::<&Golem>()
+                    .query::<&Enemy>()
                     .iter(world)
                     .map(|g| format!("{:?}->{:?}", g.state, g.target))
                     .collect();
@@ -1022,7 +1148,7 @@ fn stage(world: &mut World, s: &mut Script, _game_t: f32) -> Flow {
                 );
             }
             let raiders = world
-                .query::<&Golem>()
+                .query::<&Enemy>()
                 .iter(world)
                 .filter(|g| g.target == Some(ex))
                 .count();
@@ -1062,8 +1188,525 @@ fn stage(world: &mut World, s: &mut Script, _game_t: f32) -> Flow {
             Flow::Stay
         }
 
-        // 18. Toggle the camera to top-down (F1) and back: both views render the same game.
+        // 18. Blast Charge: a 125-force blast round into a tight stand of trees.
+        //     Splash goes through the same resolver, so it obeys floors/ceilings.
         18 => {
+            let tool = s.regulated.unwrap();
+            if s.frames == 1 {
+                for (k, n) in [
+                    (ModuleKind::PowerCore, 1),
+                    (ModuleKind::KineticAmp, 1),
+                    (ModuleKind::ThermalValve, 1),
+                    (ModuleKind::BlastCharge, 1),
+                    (ModuleKind::MuzzleEmitter(MuzzleKind::KineticLauncher), 1),
+                ] {
+                    if let Err(e) = install(world, tool, ChassisGrid::new(FrameKind::Regulated))
+                        .and_then(|_| ensure_modules(world, k, n))
+                    {
+                        return Flow::Fail(e);
+                    }
+                }
+                let rig = ChassisGrid::new(FrameKind::Regulated)
+                    .with(0, 0, ModuleKind::PowerCore, CardinalDir::East)
+                    .with(1, 0, ModuleKind::KineticAmp, CardinalDir::East)
+                    .with(2, 0, ModuleKind::ThermalValve, CardinalDir::South)
+                    .with(2, 1, ModuleKind::BlastCharge, CardinalDir::South)
+                    .with(
+                        2,
+                        2,
+                        ModuleKind::MuzzleEmitter(MuzzleKind::KineticLauncher),
+                        CardinalDir::South,
+                    );
+                if let Err(e) = install(world, tool, rig) {
+                    return Flow::Fail(e);
+                }
+                equip(world, tool);
+                // Three trees in a tight triangle, out in the open.
+                let c = Vec2::new(m(-40.0), m(60.0));
+                let mut q = CommandQueue::default();
+                let mut ids = vec![];
+                {
+                    let mut cmds = Commands::new(&mut q, world);
+                    // Neighbours flank the struck tree on the shooter's side: the blast is
+                    // centred on the impact point (its near edge), 2.36 m from each.
+                    for off in [
+                        Vec2::ZERO,
+                        Vec2::new(-m(0.6), m(2.0)),
+                        Vec2::new(-m(0.6), -m(2.0)),
+                    ] {
+                        ids.push(crate::world::spawn_node(
+                            &mut cmds,
+                            NodeKind::TimberTree,
+                            (c + off) / crate::PX_PER_M,
+                        ));
+                    }
+                }
+                q.apply(world);
+                s.target = Some(ids[0]);
+                s.extra = ids;
+                teleport(world, c - Vec2::new(m(9.0), 0.0));
+                s.mark_u = delivery_stats(world).0;
+                return Flow::Stay;
+            }
+            let ids = s.extra.clone();
+            if s.count == 0 && s.timer > 0.5 {
+                let at = world
+                    .get::<Transform>(ids[0])
+                    .map(|t| t.translation.truncate())
+                    .unwrap();
+                aim_at(world, at);
+                hold_fire(world, true);
+                s.count = 1;
+                return Flow::Stay;
+            }
+            if s.count == 1 {
+                hold_fire(world, false);
+                s.count = 2;
+                s.timer = 0.0;
+                return Flow::Stay;
+            }
+            if s.count == 2 && s.timer > 1.0 {
+                let splash = delivery_stats(world).0 - s.mark_u;
+                let hurt = ids[1..]
+                    .iter()
+                    .filter(|&&e| {
+                        world
+                            .get::<MaterialResistance>(e)
+                            .is_some_and(|m| m.hp < m.max_hp)
+                    })
+                    .count();
+                s.check(
+                    "Delivery: Blast Charge splashes neighbours through the shared resolver",
+                    splash >= 2 && hurt == 2,
+                    format!("{splash} splash hits, {hurt}/2 neighbouring trees damaged"),
+                );
+                return Flow::Next;
+            }
+            Flow::Stay
+        }
+
+        // 19. Ricochet Plate: a launcher round bounces off a boulder.
+        19 => {
+            let tool = s.regulated.unwrap();
+            if s.frames == 1 {
+                if let Err(e) = install(world, tool, ChassisGrid::new(FrameKind::Regulated))
+                    .and_then(|_| ensure_modules(world, ModuleKind::RicochetPlate, 1))
+                {
+                    return Flow::Fail(e);
+                }
+                let rig = ChassisGrid::new(FrameKind::Regulated)
+                    .with(0, 1, ModuleKind::PowerCore, CardinalDir::East)
+                    .with(1, 1, ModuleKind::RicochetPlate, CardinalDir::East)
+                    .with(
+                        2,
+                        1,
+                        ModuleKind::MuzzleEmitter(MuzzleKind::KineticLauncher),
+                        CardinalDir::East,
+                    );
+                if let Err(e) = install(world, tool, rig) {
+                    return Flow::Fail(e);
+                }
+                // Boulder at (20, 22) m, radius 3.
+                let boulder = Vec2::new(m(20.0), m(22.0));
+                teleport(world, boulder - Vec2::new(m(10.0), 0.0));
+                aim_at(world, boulder);
+                s.mark_u = delivery_stats(world).2;
+                return Flow::Stay;
+            }
+            // The blast rig above runs 36.35 pressure vs 35 dissipation: its shot
+            // correctly locked the frame for 2.5 s, so wait that out first.
+            let locked = world
+                .get::<FrameState>(tool)
+                .is_some_and(|f| f.lockout > 0.0);
+            if s.count == 0 && s.timer > 0.4 && !locked {
+                hold_fire(world, true);
+                s.count = 1;
+                return Flow::Stay;
+            }
+            if s.count == 1 {
+                hold_fire(world, false);
+                s.count = 2;
+                s.timer = 0.0;
+            }
+            if s.count == 2 && s.timer > 0.8 {
+                let bounces = delivery_stats(world).2 - s.mark_u;
+                s.check(
+                    "Delivery: Ricochet Plate bounces a round off terrain",
+                    bounces >= 1,
+                    format!("{bounces} bounce(s)"),
+                );
+                return Flow::Next;
+            }
+            Flow::Stay
+        }
+
+        // 20. Worldgen: walk out of the clearing; the mid ring streams in procedurally.
+        20 => {
+            if s.frames == 1 {
+                teleport(world, Vec2::new(m(300.0), m(30.0)));
+                return Flow::Stay;
+            }
+            if s.timer > 1.5 {
+                let here = player_chunk(world);
+                let members = chunk_members(world);
+                let near = |c: &aether_foundry::core::worldgen::ChunkCoord| c.chebyshev(here) <= 2;
+                let nodes = members.iter().filter(|m| near(&m.1) && m.2).count();
+                let foes = members.iter().filter(|m| near(&m.1) && m.3).count();
+                let loaded = world
+                    .resource::<crate::world::chunks::LoadedChunks>()
+                    .map
+                    .len();
+                screenshot(world, &dir, "08_mid_ring.png");
+                s.check(
+                    "Worldgen: the mid ring streams in around the player",
+                    loaded >= 25 && nodes > 0,
+                    format!(
+                        "{loaded} chunks loaded, {nodes} procedural nodes, {foes} enemies nearby"
+                    ),
+                );
+                return Flow::Next;
+            }
+            Flow::Stay
+        }
+
+        // 21. Outer ring: Aether Crystal (floor 160) needs an overclocked amp rig.
+        21 => {
+            let tool = s.regulated.unwrap();
+            if s.frames == 1 {
+                teleport(world, Vec2::new(m(700.0), m(40.0)));
+                for k in [
+                    ModuleKind::PowerCore,
+                    ModuleKind::ChemOverclocker,
+                    ModuleKind::KineticAmp,
+                    ModuleKind::ThermalValve,
+                    ModuleKind::MuzzleEmitter(MuzzleKind::ArcWelder),
+                ] {
+                    if let Err(e) = install(world, tool, ChassisGrid::new(FrameKind::Regulated))
+                        .and_then(|_| ensure_modules(world, k, 1))
+                    {
+                        return Flow::Fail(e);
+                    }
+                }
+                let rig = ChassisGrid::new(FrameKind::Regulated)
+                    .with(0, 0, ModuleKind::PowerCore, CardinalDir::East)
+                    .with(1, 0, ModuleKind::ChemOverclocker, CardinalDir::East)
+                    .with(2, 0, ModuleKind::KineticAmp, CardinalDir::South)
+                    .with(2, 1, ModuleKind::ThermalValve, CardinalDir::South)
+                    .with(
+                        2,
+                        2,
+                        ModuleKind::MuzzleEmitter(MuzzleKind::ArcWelder),
+                        CardinalDir::South,
+                    );
+                if let Err(e) = install(world, tool, rig) {
+                    return Flow::Fail(e);
+                }
+                equip(world, tool);
+                s.mark = stock(world, Raw::Crystal) as f32;
+                return Flow::Stay;
+            }
+            if s.timer < 1.5 {
+                return Flow::Stay; // let the chunks stream in
+            }
+            if stock(world, Raw::Crystal) >= 4 {
+                let f = compiled(world, tool)
+                    .shots
+                    .first()
+                    .map_or(0.0, |s| s.force.total());
+                screenshot(world, &dir, "09_outer_ring.png");
+                s.check(
+                    "Worldgen: outer-ring Aether Crystal mined (floor 160, needs ~175 force)",
+                    true,
+                    format!(
+                        "{} Crystal with a {f:.0}-force rig",
+                        stock(world, Raw::Crystal)
+                    ),
+                );
+                return Flow::Next;
+            }
+            if harvest(world, s, NodeKind::AetherCrystal, 4.0).is_none() {
+                return Flow::Fail("no Aether Crystal streamed in near the outer ring".into());
+            }
+            Flow::Stay
+        }
+
+        // 22. Back home: far chunks (and their roaming enemies) unload.
+        22 => {
+            if s.frames == 1 {
+                teleport(world, Vec2::new(0.0, m(-4.0)));
+                return Flow::Stay;
+            }
+            if s.timer > 2.0 {
+                let here = player_chunk(world);
+                let far = chunk_members(world)
+                    .iter()
+                    .filter(|m| {
+                        m.1.chebyshev(here) > aether_foundry::core::worldgen::STREAM_RADIUS + 1
+                    })
+                    .count();
+                let loaded = world
+                    .resource::<crate::world::chunks::LoadedChunks>()
+                    .map
+                    .len();
+                s.check(
+                    "Worldgen: chunks outside the window unload",
+                    far == 0,
+                    format!("{loaded} chunks loaded, {far} far entities left"),
+                );
+                return Flow::Next;
+            }
+            Flow::Stay
+        }
+
+        // 23. Top up iron for the crystal modules (renewable veins).
+        23 => {
+            if s.frames == 1 {
+                let tool = s.regulated.unwrap();
+                if let Err(e) = install(world, tool, rigs::breaker()) {
+                    return Flow::Fail(e);
+                }
+            }
+            if stock(world, Raw::Iron) >= 8 {
+                return Flow::Next;
+            }
+            harvest(world, s, NodeKind::IronVein, 4.0);
+            Flow::Stay
+        }
+
+        // 24. Chain Coil + Fragment Head vs a Swarm Mite pack.
+        24 => {
+            let tool = s.regulated.unwrap();
+            if s.frames == 1 {
+                for k in [
+                    ModuleKind::PowerCore,
+                    ModuleKind::ChainCoil,
+                    ModuleKind::FragmentHead,
+                    ModuleKind::MuzzleEmitter(MuzzleKind::KineticLauncher),
+                ] {
+                    if let Err(e) = install(world, tool, ChassisGrid::new(FrameKind::Regulated))
+                        .and_then(|_| ensure_modules(world, k, 1))
+                    {
+                        return Flow::Fail(e);
+                    }
+                }
+                let rig = ChassisGrid::new(FrameKind::Regulated)
+                    .with(0, 1, ModuleKind::PowerCore, CardinalDir::East)
+                    .with(1, 1, ModuleKind::ChainCoil, CardinalDir::East)
+                    .with(2, 1, ModuleKind::FragmentHead, CardinalDir::South)
+                    .with(
+                        2,
+                        2,
+                        ModuleKind::MuzzleEmitter(MuzzleKind::KineticLauncher),
+                        CardinalDir::South,
+                    );
+                if let Err(e) = install(world, tool, rig) {
+                    return Flow::Fail(e);
+                }
+                return Flow::Stay;
+            }
+            if s.frames == 3 {
+                // compile_tools ran after the rewire (it runs later in the frame than this script).
+                let c = compiled(world, tool);
+                let d = c.shots.first().map(|s| s.delivery).unwrap_or_default();
+                s.check(
+                    "Delivery: the rig compiles chain + split, under regulated dissipation",
+                    d.chains == 1 && d.split_on_impact == 3 && c.net_chassis_damage == 0.0,
+                    format!(
+                        "chains {}, split {}, net dmg {:.1}",
+                        d.chains, d.split_on_impact, c.net_chassis_damage
+                    ),
+                );
+                let spot = Vec2::new(m(-30.0), m(-60.0));
+                teleport(world, spot);
+                let pack_at = spot + Vec2::new(m(14.0), 0.0);
+                s.extra = (0..6)
+                    .map(|i| {
+                        spawn_kind(
+                            world,
+                            EnemyKind::SwarmMite,
+                            pack_at + Vec2::from_angle(i as f32 * 1.05) * m(1.6),
+                        )
+                    })
+                    .collect();
+                s.mark_u = 0;
+                let st = delivery_stats(world);
+                s.mark = (st.1 + st.3) as f32; // chains + splits before
+                return Flow::Stay;
+            }
+            if let Some(&first) = s.extra.first()
+                && let Some(tf) = world.get::<Transform>(first)
+            {
+                let at = tf.translation.truncate();
+                aim_at(world, at);
+            }
+            if s.frames > 3 && fire_once(world, s, tool, 0.25) && s.timer > 1.2 {
+                let st = delivery_stats(world);
+                let alive = s
+                    .extra
+                    .iter()
+                    .filter(|&&e| world.get_entity(e).is_ok())
+                    .count();
+                screenshot(world, &dir, "10_mite_pack.png");
+                s.check(
+                    "Delivery: Chain Coil jumps between mites, Fragment Head splits (generation-capped)",
+                    st.1 >= 1 && st.3 >= 1 && st.4 >= 3 && alive <= 4,
+                    format!("{} chain jumps, {} splits, {} fragments total, {}/6 mites left", st.1, st.3, st.4, alive),
+                );
+                return Flow::Next;
+            }
+            Flow::Stay
+        }
+
+        // 25. Shield Warden: the front plate deflects a 125-force beam; the rear takes it.
+        25 => {
+            let tool = s.regulated.unwrap();
+            if s.frames == 1 {
+                if let Err(e) = install(world, tool, rigs::breaker()) {
+                    return Flow::Fail(e);
+                }
+                let wpos = Vec2::new(m(-40.0), m(-100.0));
+                let w = spawn_kind(world, EnemyKind::ShieldWarden, wpos);
+                s.extra = vec![w];
+                teleport(world, wpos + Vec2::new(m(6.0), 0.0));
+                return Flow::Stay;
+            }
+            let w = s.extra[0];
+            let Some(wpos) = world.get::<Transform>(w).map(|t| t.translation.truncate()) else {
+                return Flow::Fail("warden vanished".into());
+            };
+            let hp = world.get::<MaterialResistance>(w).map_or(0.0, |m| m.hp);
+            match s.count {
+                0 | 1 => {
+                    // Face the player squarely, then shoot its shield.
+                    let ppos = player_pos(world);
+                    if let Some(mut e) = world.get_mut::<Enemy>(w) {
+                        e.facing = (ppos - wpos).normalize_or(Vec2::X);
+                    }
+                    aim_at(world, wpos);
+                    s.mark = hp;
+                    fire_once(world, s, tool, 0.8);
+                }
+                2 if s.timer > 0.4 => {
+                    let front_hp = hp;
+                    screenshot(world, &dir, "11_warden.png");
+                    s.check(
+                        "Enemies: Warden front plate (140) deflects a 125-force breaker",
+                        front_hp == s.mark,
+                        format!("hp {:.0} -> {front_hp:.0}", s.mark),
+                    );
+                    // Flank: step behind it while it still faces the old spot.
+                    let facing = world.get::<Enemy>(w).map_or(Vec2::X, |e| e.facing);
+                    teleport(world, wpos - facing * m(6.0));
+                    aim_at(world, wpos);
+                    s.mark = hp;
+                    s.count = 3;
+                    s.timer = 0.0;
+                }
+                3 => {
+                    let locked = world
+                        .get::<FrameState>(tool)
+                        .is_some_and(|f| f.lockout > 0.0);
+                    if s.timer > 0.2 && !locked {
+                        hold_fire(world, true);
+                        s.count = 4;
+                    }
+                }
+                4 => {
+                    hold_fire(world, false);
+                    s.count = 5;
+                    s.timer = 0.0;
+                }
+                5 if s.timer > 0.4 => {
+                    s.check(
+                        "Enemies: the same shot from behind lands (rear armor 20)",
+                        hp < s.mark,
+                        format!("hp {:.0} -> {hp:.0}", s.mark),
+                    );
+                    let _ = world.despawn(w);
+                    return Flow::Next;
+                }
+                _ => {}
+            }
+            Flow::Stay
+        }
+
+        // 26. Volatile Sappers: one dies, its blast sets off the others.
+        26 => {
+            let tool = s.regulated.unwrap();
+            if s.frames == 1 {
+                let c = Vec2::new(m(-60.0), m(-110.0));
+                s.extra = [
+                    Vec2::ZERO,
+                    Vec2::new(m(2.0), m(1.0)),
+                    Vec2::new(m(0.5), m(-2.2)),
+                ]
+                .iter()
+                .map(|o| spawn_kind(world, EnemyKind::VolatileSapper, c + *o))
+                .collect();
+                teleport(world, c - Vec2::new(m(6.5), 0.0));
+                return Flow::Stay;
+            }
+            if let Some(tf) = world.get::<Transform>(s.extra[0]) {
+                let at = tf.translation.truncate();
+                aim_at(world, at);
+            }
+            if fire_once(world, s, tool, 0.1) && s.timer > 1.0 {
+                let left = s
+                    .extra
+                    .iter()
+                    .filter(|&&e| world.get_entity(e).is_ok())
+                    .count();
+                s.check(
+                    "Enemies: a sapper's death blast chain-reacts through the cluster",
+                    left == 0,
+                    format!("{left}/3 sappers left after one shot"),
+                );
+                return Flow::Next;
+            }
+            Flow::Stay
+        }
+
+        // 27. Resonance Stalker: kites at range and lands a bolt on the player.
+        27 => {
+            if s.frames == 1 {
+                let spot = Vec2::new(m(120.0), m(120.0));
+                teleport(world, spot);
+                let st = spawn_kind(
+                    world,
+                    EnemyKind::ResonanceStalker,
+                    spot + Vec2::new(m(18.0), 0.0),
+                );
+                s.extra = vec![st];
+                let pe = player_e(world);
+                world.get_mut::<Player>(pe).unwrap().hp = 100.0;
+                s.mark = 100.0;
+                return Flow::Stay;
+            }
+            let pe = player_e(world);
+            let hp = world.get::<Player>(pe).unwrap().hp;
+            if hp < s.mark || s.timer > 8.0 {
+                let pp = player_pos(world);
+                let d = world
+                    .get::<Transform>(s.extra[0])
+                    .map(|t| t.translation.truncate().distance(pp) / crate::PX_PER_M);
+                s.check(
+                    "Enemies: a Resonance Stalker hits the player from range",
+                    hp < s.mark,
+                    format!(
+                        "player hp 100 -> {hp:.0}, stalker at {:.0} m",
+                        d.unwrap_or(0.0)
+                    ),
+                );
+                let _ = world.despawn(s.extra[0]);
+                teleport(world, Vec2::new(0.0, m(-4.0)));
+                s.stage = 29; // -> 30
+                return Flow::Next;
+            }
+            Flow::Stay
+        }
+
+        // 30. Toggle the camera to top-down (F1) and back: both views render the same game.
+        30 => {
             if s.frames == 1 {
                 screenshot(world, &dir, "06_iso.png");
                 s.queue

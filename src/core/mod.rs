@@ -4,15 +4,21 @@
 //! * [`grid`]      ChassisGrid, the eight modules, `evaluate_grid` -> CompiledTool
 //! * [`frame`]     Regulated vs Volatile frames: lockout, self-damage, detonation
 //! * [`telemetry`] workbench status badges
+//! * [`bestiary`]  enemy archetypes, directional armor, raid composition
+//! * [`delivery`]  AoE / chain / ricochet / split payloads compiled onto shots
 //! * [`economy`]   resources, recipes, nodes, golems, automation constants
+//! * [`worldgen`]  chunks, biome rings, deterministic plans, streaming window
 //! * [`rigs`]      reference wirings for each beat of the 15-minute loop
 
+pub mod bestiary;
+pub mod delivery;
 pub mod economy;
 pub mod force;
 pub mod frame;
 pub mod grid;
 pub mod rigs;
 pub mod telemetry;
+pub mod worldgen;
 
 #[cfg(test)]
 mod loop_tests;
@@ -22,12 +28,15 @@ mod purity {
     //! Enforces the domain-isolation mandate at test time.
 
     const SOURCES: &[(&str, &str)] = &[
+        ("bestiary.rs", include_str!("bestiary.rs")),
+        ("delivery.rs", include_str!("delivery.rs")),
         ("economy.rs", include_str!("economy.rs")),
         ("force.rs", include_str!("force.rs")),
         ("frame.rs", include_str!("frame.rs")),
         ("grid.rs", include_str!("grid.rs")),
         ("rigs.rs", include_str!("rigs.rs")),
         ("telemetry.rs", include_str!("telemetry.rs")),
+        ("worldgen.rs", include_str!("worldgen.rs")),
         ("loop_tests.rs", include_str!("loop_tests.rs")),
     ];
 

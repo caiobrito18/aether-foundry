@@ -1,2 +1,5 @@
 /target
 /dist
+/mobile/ios/AetherFoundry.xcodeproj
+/mobile/ios/build
+/mobile/ios/Info.plist

@@ -1,8 +1,22 @@
 //! Procedural visuals and feedback. Gameplay spawns logic entities only; this
 //! module decorates them (`Added<T>`) with layered vector art and turns [`Fx`]
 //! messages into particles, beams, shockwaves, floaters and camera shake.
+//!
+//! Art follows `docs/art-spec.md`:
+//! * [`paint`]: palette, emissive tiers, the cel-shading/outline painter, tech styles
+//! * [`units`]: silhouettes of nodes, enemies, the player, machines, pickups
+//! * [`terrain`]: ground, biome dressing, the camp, ambience
+//! * [`anim`]: gait, limbs, facing, sway, hover, glow pulses
+//! * [`life`]: pop-ins, death topples, felled trees, machine rotors
+//! * [`contact`]: `AETHER_CONTACT=<dir>` contact sheets for visual review
 
-use aether_foundry::core::economy::NodeKind;
+pub mod anim;
+pub mod contact;
+pub mod life;
+pub mod paint;
+pub mod terrain;
+pub mod units;
+
 use aether_foundry::core::force::{Channel, ForceVector};
 use aether_foundry::core::frame::{FrameKind, FrameState};
 use bevy::core_pipeline::tonemapping::{DebandDither, Tonemapping};
@@ -10,15 +24,14 @@ use bevy::post_process::bloom::Bloom;
 use bevy::prelude::*;
 
 use crate::combat::{AutomatedExtractor, Projectile};
-use crate::view::{Occluder, Pulse, ViewBasis, VisualRoot};
-use crate::world::golem::{GOLEM_RADIUS_M, Golem, GolemState};
-use crate::world::pickups::ModulePickup;
-use crate::world::player::{PLAYER_RADIUS_M, Player};
-use crate::world::{
-    BEACON_HEAL_RADIUS_M, Boulder, BoundaryWall, CLEARING_HALF_M, CampBeacon, MainCamera,
-    ResourceNode, node_radius_m,
-};
+use crate::view::{Pulse, ViewBasis};
+use crate::world::MainCamera;
+use crate::world::enemy::{Enemy, EnemyState};
+use crate::world::player::Player;
 use crate::{GameSet, m};
+use aether_foundry::core::bestiary::EnemyKind;
+use paint::{Art, MatCache, Shape, TechStyle, glow, pal, tier};
+use units::{Barrel, BarrelTip, EnemyEye, ExtractorLamp, MUZZLE_HEIGHT_M, Pivot, Spin, WardenShield};
 
 /// Visual effect requests from gameplay.
 #[derive(Message, Clone, Copy, Debug)]
@@ -65,6 +78,12 @@ pub enum Fx {
     PlayerHurt {
         amount: f32,
     },
+    /// A footfall (or a body/tree hitting the ground): dust on the plane;
+    /// heavy ones thump the camera when close.
+    Footstep {
+        pos: Vec2,
+        heavy: bool,
+    },
 }
 
 pub fn force_color(f: &ForceVector) -> Color {
@@ -77,8 +96,7 @@ pub fn force_color(f: &ForceVector) -> Color {
 }
 
 fn hdr(c: Color, k: f32) -> Color {
-    let l = c.to_linear();
-    Color::linear_rgba(l.red * k, l.green * k, l.blue * k, l.alpha)
+    glow(c, k)
 }
 
 /// Rising, fading world-space text.
@@ -118,6 +136,10 @@ pub struct Shake(pub f32);
 #[derive(Resource, Default)]
 struct CamAnchor(Option<Vec2>);
 
+/// Handheld recoil (1 on a shot, decays): kicks the weapon pivot back.
+#[derive(Resource, Default)]
+struct Recoil(f32);
+
 #[derive(Resource)]
 struct FxRng(u64);
 
@@ -135,22 +157,6 @@ impl FxRng {
     fn dir(&mut self) -> Vec2 {
         Vec2::from_angle(self.range(0.0, std::f32::consts::TAU))
     }
-}
-
-#[derive(Clone, Copy)]
-enum Shape {
-    Circle,
-    Tri,
-    Diamond,
-    Hex,
-    Hept,
-    Square,
-    Ring,
-}
-
-#[derive(Resource)]
-struct Art {
-    meshes: [Handle<Mesh>; 7],
 }
 
 #[derive(Component)]
@@ -179,24 +185,6 @@ struct Shockwave {
     material: Handle<ColorMaterial>,
 }
 
-#[derive(Component)]
-struct Barrel;
-
-#[derive(Component)]
-struct BarrelTip;
-
-#[derive(Component)]
-struct Pivot;
-
-#[derive(Component)]
-struct GolemEye(Entity);
-
-#[derive(Component)]
-struct ExtractorLamp(Entity);
-
-#[derive(Component)]
-struct Spin(f32);
-
 const MAX_PARTICLES: usize = 1500;
 
 /// Camera translation follow; the view module applies rotation/squash after it.
@@ -211,18 +199,25 @@ impl Plugin for FxPlugin {
             .insert_resource(FxRng(0x9E37_79B9_7F4A_7C15))
             .init_resource::<Shake>()
             .init_resource::<CamAnchor>()
-            .add_systems(PreStartup, init_art)
-            .add_systems(Startup, (camera_post, ground))
+            .init_resource::<MatCache>()
+            .init_resource::<TechStyle>()
+            .init_resource::<terrain::Ambience>()
+            .init_resource::<Recoil>()
+            .add_observer(life::on_enemy_removed)
+            .add_systems(PreStartup, paint::init_art)
+            .add_systems(Startup, (camera_post, terrain::ground, terrain::spawn_ambience))
             .add_systems(
                 Update,
                 (
+                    units::cycle_style,
                     (
-                        decorate_nodes,
-                        decorate_static,
-                        decorate_golems,
-                        decorate_player,
-                        decorate_extractors,
-                        decorate_pickups,
+                        units::decorate_nodes,
+                        units::decorate_static,
+                        units::decorate_enemies,
+                        terrain::decorate_chunk_ground,
+                        units::decorate_player,
+                        units::decorate_extractors,
+                        units::decorate_pickups,
                         decorate_projectiles,
                     ),
                     (
@@ -233,8 +228,20 @@ impl Plugin for FxPlugin {
                         spins,
                         floaters,
                         barrel,
-                        golem_eyes,
+                        enemy_eyes,
+                        warden_shields,
                         extractor_lamps,
+                    ),
+                    (
+                        (anim::gaits, anim::limbs, life::corpses, life::appears).chain(),
+                        life::node_transitions,
+                        life::rotors,
+                        anim::facings,
+                        anim::sways,
+                        anim::hovers,
+                        anim::glow_pulses,
+                        terrain::camp_tint,
+                        terrain::ambience,
                     ),
                 )
                     .chain()
@@ -246,745 +253,19 @@ impl Plugin for FxPlugin {
                     .in_set(CameraFollow)
                     .before(TransformSystems::Propagate),
             );
+        contact::plugin(app);
     }
-}
-
-fn init_art(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>) {
-    commands.insert_resource(Art {
-        meshes: [
-            meshes.add(Circle::new(1.0)),
-            meshes.add(RegularPolygon::new(1.0, 3)),
-            meshes.add(RegularPolygon::new(1.0, 4)),
-            meshes.add(RegularPolygon::new(1.0, 6)),
-            meshes.add(RegularPolygon::new(1.0, 7)),
-            meshes.add(Rectangle::new(1.0, 1.0)),
-            meshes.add(Annulus::new(0.82, 1.0)),
-        ],
-    });
-}
-
-/// One mesh shape with its own color material.
-fn shape(
-    art: &Art,
-    mats: &mut Assets<ColorMaterial>,
-    s: Shape,
-    color: Color,
-    offset: Vec2,
-    scale: Vec2,
-    z: f32,
-    rot: f32,
-) -> impl Bundle {
-    (
-        Mesh2d(art.meshes[s as usize].clone()),
-        MeshMaterial2d(mats.add(color)),
-        Transform {
-            translation: offset.extend(z),
-            rotation: Quat::from_rotation_z(rot),
-            scale: scale.extend(1.0),
-        },
-    )
 }
 
 fn camera_post(mut commands: Commands, cam: Single<Entity, With<MainCamera>>) {
     commands.entity(*cam).insert((
         Tonemapping::TonyMcMapface,
         Bloom {
-            intensity: 0.16,
+            intensity: 0.18,
             ..Bloom::NATURAL
         },
         DebandDither::Enabled,
     ));
-}
-
-fn hash(p: Vec2) -> f32 {
-    ((p.x * 12.9898 + p.y * 78.233).sin() * 43_758.547)
-        .fract()
-        .abs()
-}
-
-fn ground(
-    mut commands: Commands,
-    art: Res<Art>,
-    mut mats: ResMut<Assets<ColorMaterial>>,
-    mut rng: ResMut<FxRng>,
-) {
-    let half = m(CLEARING_HALF_M);
-    commands.spawn((
-        Sprite::from_color(Color::srgb(0.085, 0.10, 0.08), Vec2::splat(half * 2.0)),
-        Transform::from_xyz(0.0, 0.0, -10.0),
-    ));
-    let tints = [
-        Color::srgba(0.14, 0.20, 0.12, 0.5),
-        Color::srgba(0.09, 0.12, 0.08, 0.5),
-        Color::srgba(0.18, 0.15, 0.10, 0.4),
-    ];
-    let tint_mats: Vec<_> = tints.iter().map(|&c| mats.add(c)).collect();
-    for _ in 0..900 {
-        let p = Vec2::new(rng.range(-half, half), rng.range(-half, half));
-        let r = m(rng.range(2.5, 12.0));
-        let k = (rng.f() * 3.0) as usize % 3;
-        commands.spawn((
-            Mesh2d(art.meshes[Shape::Circle as usize].clone()),
-            MeshMaterial2d(tint_mats[k].clone()),
-            Transform::from_translation(p.extend(-9.5 + rng.f() * 0.2))
-                .with_scale(Vec3::new(r, r * rng.range(0.5, 1.0), 1.0))
-                .with_rotation(Quat::from_rotation_z(rng.range(0.0, 3.0))),
-        ));
-    }
-    // Camp pad.
-    commands.spawn(shape(
-        &art,
-        &mut mats,
-        Shape::Circle,
-        Color::srgba(0.25, 0.28, 0.32, 0.35),
-        Vec2::ZERO,
-        Vec2::splat(m(BEACON_HEAL_RADIUS_M)),
-        -9.0,
-        0.0,
-    ));
-    commands.spawn(shape(
-        &art,
-        &mut mats,
-        Shape::Ring,
-        Color::srgba(0.4, 0.8, 1.0, 0.25),
-        Vec2::ZERO,
-        Vec2::splat(m(BEACON_HEAL_RADIUS_M)),
-        -8.9,
-        0.0,
-    ));
-}
-
-/// Upright visual root + flat ground shadow under `e`.
-///
-/// Children of the root are authored in billboard space: x right, y up (px),
-/// the entity's foot at the origin. z offsets stay tiny (0.001 steps) so that
-/// depth sorting between different entities wins over intra-entity layering.
-fn root(
-    commands: &mut Commands,
-    art: &Art,
-    mats: &mut Assets<ColorMaterial>,
-    e: Entity,
-    parent_z: f32,
-    shadow: Vec2,
-) -> Entity {
-    let v = commands
-        .spawn((VisualRoot, Transform::default(), Visibility::default()))
-        .id();
-    let s = commands
-        .spawn(shape(
-            art,
-            mats,
-            Shape::Circle,
-            Color::srgba(0.0, 0.0, 0.0, 0.38),
-            Vec2::ZERO,
-            shadow,
-            0.2 - parent_z,
-            0.0,
-        ))
-        .id();
-    commands
-        .entity(e)
-        .insert(Visibility::default())
-        .add_children(&[s, v]);
-    v
-}
-
-fn decorate_nodes(
-    mut commands: Commands,
-    art: Res<Art>,
-    mut mats: ResMut<Assets<ColorMaterial>>,
-    q: Query<(Entity, &ResourceNode, &Transform), Added<ResourceNode>>,
-) {
-    for (e, node, tf) in &q {
-        let p = tf.translation.truncate();
-        let h = hash(p);
-        let rot = h * std::f32::consts::TAU;
-        let r = m(node_radius_m(node.kind));
-        match node.kind {
-            NodeKind::LooseBranch => {
-                let v = root(
-                    &mut commands,
-                    &art,
-                    &mut mats,
-                    e,
-                    tf.translation.z,
-                    Vec2::new(r * 0.9, r * 0.5),
-                );
-                let mats = &mut *mats;
-                commands.entity(v).with_children(|c| {
-                    c.spawn(shape(
-                        &art,
-                        mats,
-                        Shape::Square,
-                        Color::srgb(0.42, 0.28, 0.15),
-                        Vec2::new(0.0, m(0.12)),
-                        Vec2::new(m(1.3), m(0.17)),
-                        0.001,
-                        h * 0.4 - 0.2,
-                    ));
-                    c.spawn(shape(
-                        &art,
-                        mats,
-                        Shape::Square,
-                        Color::srgb(0.56, 0.39, 0.21),
-                        Vec2::new(m(0.3), m(0.26)),
-                        Vec2::new(m(0.55), m(0.11)),
-                        0.002,
-                        0.6,
-                    ));
-                });
-            }
-            NodeKind::TimberTree => {
-                let v = root(
-                    &mut commands,
-                    &art,
-                    &mut mats,
-                    e,
-                    tf.translation.z,
-                    Vec2::new(r * 1.25, r * 1.05),
-                );
-                let mats = &mut *mats;
-                commands.entity(v).with_children(|c| {
-                    c.spawn(shape(
-                        &art,
-                        mats,
-                        Shape::Square,
-                        Color::srgb(0.24, 0.16, 0.08),
-                        Vec2::new(0.0, m(1.1)),
-                        Vec2::new(m(0.55), m(2.2)),
-                        0.001,
-                        0.0,
-                    ));
-                    c.spawn(shape(
-                        &art,
-                        mats,
-                        Shape::Square,
-                        Color::srgb(0.36, 0.24, 0.12),
-                        Vec2::new(-m(0.1), m(1.1)),
-                        Vec2::new(m(0.16), m(2.1)),
-                        0.0015,
-                        0.0,
-                    ));
-                    let canopy = [
-                        ((0.0, 2.9), 1.6, Color::srgb(0.09, 0.27, 0.12), 0.002),
-                        ((0.5, 3.0), 0.85, Color::srgb(0.11, 0.33, 0.15), 0.0025),
-                        ((-0.3, 3.3), 1.15, Color::srgb(0.14, 0.41, 0.17), 0.003),
-                        ((-0.55, 3.65), 0.5, Color::srgb(0.27, 0.57, 0.26), 0.0035),
-                    ];
-                    for ((x, y), size, color, z) in canopy {
-                        c.spawn((
-                            shape(
-                                &art,
-                                mats,
-                                Shape::Hept,
-                                color,
-                                Vec2::new(m(x), m(y)),
-                                Vec2::splat(m(size)),
-                                z,
-                                rot + x,
-                            ),
-                            Occluder {
-                                owner: e,
-                                alpha: 1.0,
-                            },
-                        ));
-                    }
-                });
-            }
-            NodeKind::IronVein => {
-                let v = root(
-                    &mut commands,
-                    &art,
-                    &mut mats,
-                    e,
-                    tf.translation.z,
-                    Vec2::new(r * 1.2, r * 0.95),
-                );
-                let mats = &mut *mats;
-                commands.entity(v).with_children(|c| {
-                    c.spawn(shape(
-                        &art,
-                        mats,
-                        Shape::Hex,
-                        Color::srgb(0.20, 0.17, 0.16),
-                        Vec2::new(0.0, m(0.75)),
-                        Vec2::new(r, r * 0.72),
-                        0.001,
-                        0.0,
-                    ));
-                    c.spawn(shape(
-                        &art,
-                        mats,
-                        Shape::Hex,
-                        Color::srgb(0.33, 0.30, 0.29),
-                        Vec2::new(0.0, m(0.98)),
-                        Vec2::new(r * 0.8, r * 0.52),
-                        0.0015,
-                        0.0,
-                    ));
-                    c.spawn(shape(
-                        &art,
-                        mats,
-                        Shape::Hex,
-                        Color::srgb(0.47, 0.44, 0.43),
-                        Vec2::new(-m(0.25), m(1.25)),
-                        Vec2::new(r * 0.42, r * 0.28),
-                        0.002,
-                        0.0,
-                    ));
-                    for k in 0..6 {
-                        let hk = hash(p + Vec2::splat(k as f32 * 7.3));
-                        let at = Vec2::new(
-                            m(-1.15 + 2.3 * hk),
-                            m(0.45 + 0.9 * hash(p - Vec2::splat(k as f32 * 3.1))),
-                        );
-                        c.spawn(shape(
-                            &art,
-                            mats,
-                            Shape::Diamond,
-                            Color::srgb(1.7, 0.7, 0.25),
-                            at,
-                            Vec2::splat(m(0.2)),
-                            0.003,
-                            hk * 3.0,
-                        ));
-                    }
-                });
-            }
-        }
-    }
-}
-
-fn decorate_static(
-    mut commands: Commands,
-    art: Res<Art>,
-    mut mats: ResMut<Assets<ColorMaterial>>,
-    beacons: Query<(Entity, &Transform), Added<CampBeacon>>,
-    boulders: Query<(Entity, &Boulder, &Transform), Added<Boulder>>,
-    walls: Query<(Entity, &BoundaryWall), Added<BoundaryWall>>,
-) {
-    for (e, tf) in &beacons {
-        let v = root(
-            &mut commands,
-            &art,
-            &mut mats,
-            e,
-            tf.translation.z,
-            Vec2::new(m(1.5), m(1.25)),
-        );
-        let mats = &mut *mats;
-        commands.entity(v).with_children(|c| {
-            c.spawn(shape(
-                &art,
-                mats,
-                Shape::Hex,
-                Color::srgb(0.2, 0.22, 0.28),
-                Vec2::new(0.0, m(0.35)),
-                Vec2::new(m(1.4), m(0.6)),
-                0.001,
-                0.0,
-            ));
-            c.spawn(shape(
-                &art,
-                mats,
-                Shape::Square,
-                Color::srgb(0.3, 0.34, 0.42),
-                Vec2::new(0.0, m(1.75)),
-                Vec2::new(m(0.8), m(2.7)),
-                0.002,
-                0.0,
-            ));
-            c.spawn(shape(
-                &art,
-                mats,
-                Shape::Square,
-                Color::srgb(0.5, 1.6, 2.2),
-                Vec2::new(0.0, m(1.75)),
-                Vec2::new(m(0.16), m(2.4)),
-                0.003,
-                0.0,
-            ));
-            c.spawn(shape(
-                &art,
-                mats,
-                Shape::Diamond,
-                Color::srgb(0.6, 2.4, 3.2),
-                Vec2::new(0.0, m(3.75)),
-                Vec2::new(m(0.55), m(0.95)),
-                0.004,
-                0.0,
-            ));
-        });
-    }
-    for (e, b, tf) in &boulders {
-        let r = m(b.radius_m);
-        let rot = hash(tf.translation.truncate()) * 0.6;
-        let v = root(
-            &mut commands,
-            &art,
-            &mut mats,
-            e,
-            tf.translation.z,
-            Vec2::new(r * 1.15, r * 0.95),
-        );
-        let mats = &mut *mats;
-        commands.entity(v).with_children(|c| {
-            c.spawn(shape(
-                &art,
-                mats,
-                Shape::Hept,
-                Color::srgb(0.30, 0.30, 0.32),
-                Vec2::new(0.0, r * 0.62),
-                Vec2::new(r, r * 0.82),
-                0.001,
-                rot,
-            ));
-            c.spawn(shape(
-                &art,
-                mats,
-                Shape::Hept,
-                Color::srgb(0.42, 0.42, 0.44),
-                Vec2::new(-r * 0.12, r * 0.8),
-                Vec2::new(r * 0.72, r * 0.55),
-                0.0015,
-                rot,
-            ));
-            c.spawn(shape(
-                &art,
-                mats,
-                Shape::Hept,
-                Color::srgb(0.55, 0.55, 0.57),
-                Vec2::new(-r * 0.28, r * 1.0),
-                Vec2::new(r * 0.36, r * 0.26),
-                0.002,
-                rot,
-            ));
-        });
-    }
-    for (e, w) in &walls {
-        commands
-            .entity(e)
-            .insert(Sprite::from_color(Color::srgb(0.18, 0.16, 0.14), w.size));
-    }
-}
-
-fn decorate_golems(
-    mut commands: Commands,
-    art: Res<Art>,
-    mut mats: ResMut<Assets<ColorMaterial>>,
-    q: Query<(Entity, &Transform), Added<Golem>>,
-) {
-    for (e, tf) in &q {
-        let v = root(
-            &mut commands,
-            &art,
-            &mut mats,
-            e,
-            tf.translation.z,
-            Vec2::new(m(2.2), m(1.8)),
-        );
-        let mats = &mut *mats;
-        commands.entity(v).with_children(|c| {
-            let dark = Color::srgb(0.25, 0.21, 0.17);
-            let body = Color::srgb(0.34, 0.29, 0.23);
-            let plate = Color::srgb(0.48, 0.40, 0.30);
-            for sx in [-1.0, 1.0] {
-                c.spawn(shape(
-                    &art,
-                    mats,
-                    Shape::Square,
-                    dark,
-                    Vec2::new(m(0.65 * sx), m(0.65)),
-                    Vec2::new(m(0.62), m(1.3)),
-                    0.001,
-                    0.0,
-                ));
-            }
-            c.spawn(shape(
-                &art,
-                mats,
-                Shape::Hex,
-                body,
-                Vec2::new(0.0, m(2.1)),
-                Vec2::splat(m(1.45)),
-                0.002,
-                0.0,
-            ));
-            c.spawn(shape(
-                &art,
-                mats,
-                Shape::Ring,
-                plate,
-                Vec2::new(0.0, m(2.1)),
-                Vec2::splat(m(1.25)),
-                0.0025,
-                0.0,
-            ));
-            c.spawn(shape(
-                &art,
-                mats,
-                Shape::Hex,
-                plate,
-                Vec2::new(0.0, m(2.1)),
-                Vec2::splat(m(0.6)),
-                0.0026,
-                0.52,
-            ));
-            for sx in [-1.0, 1.0] {
-                c.spawn(shape(
-                    &art,
-                    mats,
-                    Shape::Square,
-                    Color::srgb(0.40, 0.34, 0.27),
-                    Vec2::new(m(1.6 * sx), m(1.9)),
-                    Vec2::new(m(0.55), m(1.6)),
-                    0.003,
-                    0.0,
-                ));
-                c.spawn(shape(
-                    &art,
-                    mats,
-                    Shape::Hex,
-                    dark,
-                    Vec2::new(m(1.6 * sx), m(1.0)),
-                    Vec2::splat(m(0.45)),
-                    0.0035,
-                    0.0,
-                ));
-            }
-            c.spawn(shape(
-                &art,
-                mats,
-                Shape::Hex,
-                Color::srgb(0.38, 0.32, 0.26),
-                Vec2::new(0.0, m(3.4)),
-                Vec2::splat(m(0.62)),
-                0.004,
-                0.0,
-            ));
-            c.spawn((
-                Sprite::from_color(Color::srgb(2.6, 0.7, 0.2), Vec2::new(m(0.5), m(0.26))),
-                Transform::from_xyz(0.0, m(3.4), 0.005),
-                GolemEye(e),
-            ));
-        });
-    }
-}
-
-fn decorate_player(
-    mut commands: Commands,
-    art: Res<Art>,
-    mut mats: ResMut<Assets<ColorMaterial>>,
-    q: Query<(Entity, &Transform), Added<Player>>,
-) {
-    for (e, tf) in &q {
-        let r = m(PLAYER_RADIUS_M);
-        let v = root(
-            &mut commands,
-            &art,
-            &mut mats,
-            e,
-            tf.translation.z,
-            Vec2::new(m(0.95), m(0.75)),
-        );
-        let mats = &mut *mats;
-        commands.entity(v).with_children(|c| {
-            c.spawn(shape(
-                &art,
-                mats,
-                Shape::Square,
-                Color::srgb(0.24, 0.22, 0.2),
-                Vec2::new(0.0, m(0.45)),
-                Vec2::new(m(0.55), m(0.9)),
-                0.001,
-                0.0,
-            ));
-            c.spawn(shape(
-                &art,
-                mats,
-                Shape::Circle,
-                Color::srgb(0.3, 0.26, 0.22),
-                Vec2::new(0.0, m(1.2)),
-                Vec2::new(m(0.62), m(0.66)),
-                0.002,
-                0.0,
-            ));
-            c.spawn(shape(
-                &art,
-                mats,
-                Shape::Circle,
-                Color::srgb(0.88, 0.82, 0.7),
-                Vec2::new(0.0, m(1.2)),
-                Vec2::splat(m(0.48)),
-                0.0025,
-                0.0,
-            ));
-            c.spawn(shape(
-                &art,
-                mats,
-                Shape::Circle,
-                Color::srgb(0.93, 0.8, 0.66),
-                Vec2::new(0.0, m(1.95)),
-                Vec2::splat(m(0.36)),
-                0.003,
-                0.0,
-            ));
-            c.spawn((
-                Pivot,
-                Transform::from_xyz(0.0, m(1.15), 0.004),
-                Visibility::default(),
-            ))
-            .with_children(|w| {
-                w.spawn((
-                    Barrel,
-                    Sprite::from_color(Color::srgb(0.4, 0.45, 0.55), Vec2::new(r * 1.4, r * 0.55)),
-                    Transform::from_xyz(r * 1.05, 0.0, 0.0),
-                ));
-                w.spawn((
-                    BarrelTip,
-                    Sprite::from_color(Color::WHITE, Vec2::new(r * 0.3, r * 0.55)),
-                    Transform::from_xyz(r * 1.85, 0.0, 0.0002),
-                ));
-            });
-        });
-    }
-}
-
-fn decorate_extractors(
-    mut commands: Commands,
-    art: Res<Art>,
-    mut mats: ResMut<Assets<ColorMaterial>>,
-    q: Query<(Entity, &Transform), Added<AutomatedExtractor>>,
-) {
-    for (e, tf) in &q {
-        let s = m(2.4);
-        let v = root(
-            &mut commands,
-            &art,
-            &mut mats,
-            e,
-            tf.translation.z,
-            Vec2::new(s * 0.75, s * 0.65),
-        );
-        let mats = &mut *mats;
-        commands.entity(v).with_children(|c| {
-            for sx in [-1.0, 1.0] {
-                c.spawn(shape(
-                    &art,
-                    mats,
-                    Shape::Square,
-                    Color::srgb(0.5, 0.5, 0.55),
-                    Vec2::new(s * 0.38 * sx, m(0.2)),
-                    Vec2::new(m(0.22), m(0.5)),
-                    0.001,
-                    0.0,
-                ));
-            }
-            c.spawn(shape(
-                &art,
-                mats,
-                Shape::Square,
-                Color::srgb(0.17, 0.18, 0.22),
-                Vec2::new(0.0, m(1.35)),
-                Vec2::new(s, m(2.0)),
-                0.0015,
-                0.0,
-            ));
-            c.spawn(shape(
-                &art,
-                mats,
-                Shape::Square,
-                Color::srgb(0.09, 0.09, 0.11),
-                Vec2::new(0.0, m(1.35)),
-                Vec2::new(s * 0.74, m(1.5)),
-                0.002,
-                0.0,
-            ));
-            c.spawn(shape(
-                &art,
-                mats,
-                Shape::Square,
-                Color::srgb(0.32, 0.34, 0.40),
-                Vec2::new(0.0, m(2.55)),
-                Vec2::new(s, m(0.45)),
-                0.0025,
-                0.0,
-            ));
-            for (x, y) in [(-1.0, 0.45), (1.0, 0.45), (-1.0, 2.25), (1.0, 2.25)] {
-                c.spawn(shape(
-                    &art,
-                    mats,
-                    Shape::Circle,
-                    Color::srgb(0.9, 1.2, 1.6),
-                    Vec2::new(s * 0.42 * x, m(y)),
-                    Vec2::splat(m(0.11)),
-                    0.003,
-                    0.0,
-                ));
-            }
-            c.spawn((
-                shape(
-                    &art,
-                    mats,
-                    Shape::Tri,
-                    Color::srgb(0.75, 0.7, 0.5),
-                    Vec2::new(0.0, m(1.35)),
-                    Vec2::splat(s * 0.26),
-                    0.0035,
-                    -std::f32::consts::FRAC_PI_2,
-                ),
-                Spin(0.0),
-            ));
-            c.spawn((
-                Sprite::from_color(Color::srgb(0.4, 0.4, 0.35), Vec2::splat(s * 0.13)),
-                Transform::from_xyz(s * 0.36, m(2.6), 0.004),
-                ExtractorLamp(e),
-            ));
-        });
-    }
-}
-
-fn decorate_pickups(
-    mut commands: Commands,
-    art: Res<Art>,
-    mut mats: ResMut<Assets<ColorMaterial>>,
-    q: Query<(Entity, &ModulePickup, &Transform), Added<ModulePickup>>,
-) {
-    for (e, pk, tf) in &q {
-        let v = root(
-            &mut commands,
-            &art,
-            &mut mats,
-            e,
-            tf.translation.z,
-            Vec2::new(m(0.45), m(0.35)),
-        );
-        let mats = &mut *mats;
-        commands.entity(v).with_children(|c| {
-            c.spawn((
-                shape(
-                    &art,
-                    mats,
-                    Shape::Diamond,
-                    Color::srgb(1.6, 1.3, 0.4),
-                    Vec2::new(0.0, m(0.5)),
-                    Vec2::new(m(0.4), m(0.5)),
-                    0.001,
-                    0.0,
-                ),
-                Spin(2.5),
-            ));
-            c.spawn((
-                Text2d::new(pk.kind.glyph()),
-                TextFont {
-                    font_size: FontSize::Px(9.0),
-                    ..default()
-                },
-                TextColor(Color::srgb(1.0, 0.95, 0.7)),
-                Transform::from_xyz(0.0, m(1.25), 0.002),
-            ));
-        });
-    }
 }
 
 /// Launcher rounds fly on the ground plane; their glow is drawn at muzzle height.
@@ -994,14 +275,20 @@ fn decorate_projectiles(
     q: Query<(Entity, &ProjectileLook, &Transform), Added<ProjectileLook>>,
 ) {
     for (e, look, tf) in &q {
-        let lift = tf.rotation.inverse() * (basis.up() * m(1.1)).extend(0.0);
+        let lift = tf.rotation.inverse() * (basis.up() * m(MUZZLE_HEIGHT_M)).extend(0.0);
         commands
             .entity(e)
             .insert(Visibility::default())
-            .with_child((
-                Sprite::from_color(hdr(look.0, 4.0), Vec2::new(m(1.2), m(0.45))),
-                Transform::from_translation(lift.truncate().extend(0.0)),
-            ));
+            .with_children(|c| {
+                c.spawn((
+                    Sprite::from_color(hdr(look.0, 1.2).with_alpha(0.35), Vec2::new(m(1.8), m(0.9))),
+                    Transform::from_translation(lift.truncate().extend(-0.01)),
+                ));
+                c.spawn((
+                    Sprite::from_color(hdr(look.0, tier::ACTIVE), Vec2::new(m(1.2), m(0.4))),
+                    Transform::from_translation(lift.truncate().extend(0.0)),
+                ));
+            });
     }
 }
 
@@ -1038,9 +325,13 @@ fn spawn_fx(
     basis: Res<ViewBasis>,
     mut rng: ResMut<FxRng>,
     mut shake: ResMut<Shake>,
+    mut recoil: ResMut<Recoil>,
+    anchor: Res<CamAnchor>,
+    player: Query<&Transform, With<Player>>,
     existing: Query<(), With<Particle>>,
     projectiles: Query<&Transform, With<Projectile>>,
 ) {
+    let player_pos = player.single().ok().map(|t| t.translation.truncate());
     let mut budget = MAX_PARTICLES.saturating_sub(existing.iter().count());
     let mut burst = |commands: &mut Commands,
                      rng: &mut FxRng,
@@ -1076,8 +367,13 @@ fn spawn_fx(
             );
         }
     };
-    let lift = basis.up() * m(1.0);
+    let lift = basis.up() * m(MUZZLE_HEIGHT_M);
     for ev in events.read() {
+        if let (Fx::Muzzle { pos, .. }, Some(pp)) = (ev, player_pos)
+            && pos.distance(pp) < m(3.0)
+        {
+            recoil.0 = 1.0;
+        }
         match lifted(*ev, lift) {
             Fx::Muzzle { pos, dir, color } => burst(
                 &mut commands,
@@ -1087,7 +383,7 @@ fn spawn_fx(
                 dir,
                 0.5,
                 (12.0, 30.0),
-                hdr(color, 4.0),
+                hdr(color, tier::FLASH),
                 (0.25, 0.45),
                 (0.05, 0.12),
                 10.0,
@@ -1099,18 +395,26 @@ fn spawn_fx(
                 color,
                 power,
             } => {
+                // Active-tier core, a white-hot centre line and a soft halo.
                 let d = to - from;
                 let width = m(0.25 + (power / 200.0).min(1.0) * 0.4);
-                commands.spawn((
-                    Fade {
-                        life: 0.12,
-                        max_life: 0.12,
-                        alpha: 1.0,
-                    },
-                    Sprite::from_color(hdr(color, 4.0), Vec2::new(d.length(), width)),
-                    Transform::from_translation(((from + to) / 2.0).extend(25.0))
-                        .with_rotation(Quat::from_rotation_z(d.to_angle())),
-                ));
+                let tf = Transform::from_translation(((from + to) / 2.0).extend(25.0))
+                    .with_rotation(Quat::from_rotation_z(d.to_angle()));
+                for (col, w, alpha, dz) in [
+                    (hdr(color, 1.2), width * 2.6, 0.3, 0.0),
+                    (hdr(color, tier::ACTIVE), width, 1.0, 0.01),
+                    (hdr(pal::KINETIC, tier::ACTIVE), width * 0.3, 1.0, 0.02),
+                ] {
+                    commands.spawn((
+                        Fade {
+                            life: 0.12,
+                            max_life: 0.12,
+                            alpha,
+                        },
+                        Sprite::from_color(col.with_alpha(alpha), Vec2::new(d.length(), w)),
+                        tf.with_translation(tf.translation + Vec3::Z * dz),
+                    ));
+                }
             }
             Fx::Hit {
                 pos,
@@ -1128,7 +432,7 @@ fn spawn_fx(
                     Vec2::ZERO,
                     0.0,
                     (8.0, 28.0),
-                    hdr(color, 3.0),
+                    hdr(color, tier::FLASH),
                     (0.2, 0.4),
                     (0.15, 0.35),
                     6.0,
@@ -1144,7 +448,7 @@ fn spawn_fx(
                 -dir,
                 1.2,
                 (8.0, 20.0),
-                Color::srgb(1.6, 1.5, 1.2),
+                hdr(pal::SPARK, tier::FLASH),
                 (0.12, 0.25),
                 (0.1, 0.25),
                 8.0,
@@ -1198,7 +502,7 @@ fn spawn_fx(
                     &art,
                     &mut mats,
                     pos,
-                    m(GOLEM_RADIUS_M + 2.6),
+                    m(4.4),
                     Color::srgba(1.0, 0.8, 0.5, 0.6),
                     0.3,
                 );
@@ -1268,6 +572,28 @@ fn spawn_fx(
                 shake.0 = (shake.0 + 0.8).min(1.0);
             }
             Fx::PlayerHurt { amount } => shake.0 = (shake.0 + amount * 0.01).min(1.0),
+            Fx::Footstep { pos, heavy } => {
+                let (n, size, speed) = if heavy { (7, (0.7, 1.2), (2.0, 6.0)) } else { (2, (0.35, 0.6), (1.0, 3.0)) };
+                burst(
+                    &mut commands,
+                    &mut rng,
+                    n,
+                    pos,
+                    Vec2::ZERO,
+                    0.0,
+                    speed,
+                    paint::mix(pal::DIRT, pal::STONE, 0.4).with_alpha(if heavy { 0.55 } else { 0.4 }),
+                    size,
+                    (0.35, 0.7),
+                    5.0,
+                    m(if heavy { 1.6 } else { 0.8 }),
+                );
+                if heavy && let Some(a) = anchor.0 {
+                    // Thump falls off with distance from the camera.
+                    let near = 1.0 - (pos.distance(a) / m(30.0)).min(1.0);
+                    shake.0 = (shake.0 + 0.14 * near).min(1.0);
+                }
+            }
         }
     }
     // Launcher trails.
@@ -1280,7 +606,7 @@ fn spawn_fx(
             &mut commands,
             tf.translation.truncate() + lift * 1.1,
             Vec2::ZERO,
-            Color::srgba(1.5, 1.4, 0.9, 0.5),
+            hdr(pal::SPARK, 1.2).with_alpha(0.5),
             m(0.3),
             0.15,
             0.0,
@@ -1354,9 +680,9 @@ fn spawn_shockwave(
             alpha: color.alpha(),
             material: material.clone(),
         },
-        Mesh2d(art.meshes[Shape::Ring as usize].clone()),
+        Mesh2d(art.mesh(Shape::Ring)),
         MeshMaterial2d(material),
-        Transform::from_translation(pos.extend(28.0)).with_scale(Vec3::splat(radius * 0.25)),
+        Transform::from_translation(pos.extend(28.0)).with_scale(Vec3::splat(radius * 0.5)),
     ));
 }
 
@@ -1408,11 +734,9 @@ fn shockwaves(
         }
         let t = 1.0 - s.life / s.max_life;
         let ease = 1.0 - (1.0 - t).powi(3);
-        tf.scale = Vec3::new(
-            s.radius * (0.25 + 0.75 * ease),
-            s.radius * (0.25 + 0.75 * ease),
-            1.0,
-        );
+        // The ring mesh is unit-diameter: scale by the diameter.
+        let d = 2.0 * s.radius * (0.25 + 0.75 * ease);
+        tf.scale = Vec3::new(d, d, 1.0);
         if let Some(mut mat) = mats.get_mut(&s.material) {
             mat.color.set_alpha(s.alpha * (1.0 - t));
         }
@@ -1450,15 +774,28 @@ fn floaters(
 }
 
 fn barrel(
+    time: Res<Time>,
+    mut recoil: ResMut<Recoil>,
     basis: Res<ViewBasis>,
+    style: Res<TechStyle>,
     player: Single<&Player>,
     frames: Query<&FrameState>,
     mut pivot: Single<&mut Transform, With<Pivot>>,
     mut barrel: Single<(&mut Sprite, &mut Visibility), (With<Barrel>, Without<BarrelTip>)>,
     mut tip: Single<(&mut Sprite, &mut Visibility), (With<BarrelTip>, Without<Barrel>)>,
 ) {
-    // The pivot lives in upright billboard space: aim at the *screen* direction.
-    pivot.rotation = Quat::from_rotation_z(basis.world_to_screen(player.aim).to_angle());
+    // The pivot lives in upright billboard space: aim at the *screen* direction,
+    // and tuck the tool behind the body when aiming away from the viewer.
+    let screen = basis.world_to_screen(player.aim);
+    pivot.rotation = Quat::from_rotation_z(screen.to_angle());
+    // Kick back along the aim and snap forward again; a touch of muzzle climb.
+    recoil.0 = (recoil.0 - time.delta_secs() * 7.0).max(0.0);
+    let kick = recoil.0 * recoil.0;
+    let back = screen.normalize_or(Vec2::X) * -m(0.35) * kick;
+    pivot.translation.x = back.x;
+    pivot.translation.y = m(MUZZLE_HEIGHT_M) + back.y;
+    pivot.rotate_z(0.18 * kick * if screen.x < 0.0 { -1.0 } else { 1.0 });
+    pivot.translation.z = if screen.normalize_or_zero().y > 0.35 { 0.00015 } else { 0.02 };
     let Some(frame) = player.equipped.and_then(|e| frames.get(e).ok()) else {
         *barrel.1 = Visibility::Hidden;
         *tip.1 = Visibility::Hidden;
@@ -1466,28 +803,74 @@ fn barrel(
     };
     *barrel.1 = Visibility::Inherited;
     *tip.1 = Visibility::Inherited;
+    let t = style.palette();
     barrel.0.color = match frame.kind {
-        FrameKind::Regulated => Color::srgb(0.4, 0.46, 0.56),
-        FrameKind::Volatile => Color::srgb(0.62, 0.3, 0.2),
+        FrameKind::Regulated => t.casing,
+        FrameKind::Volatile => pal::VOLATILE,
     };
     let wear = 1.0 - frame.hp / frame.kind.spec().max_hp;
     tip.0.color = if frame.lockout > 0.0 {
-        Color::srgb(0.8, 1.2, 1.8)
+        hdr(pal::KINETIC, tier::IDLE)
+    } else if frame.kind == FrameKind::Volatile && wear > 0.5 {
+        // Volatile below half HP: cracks run hot (active tier).
+        hdr(pal::CRIT, tier::ACTIVE)
     } else {
-        Color::srgb(0.8 + wear * 3.0, 0.8, 0.7 - wear * 0.5)
+        paint::mix(hdr(t.glow2, tier::IDLE), hdr(pal::CRIT, tier::ACTIVE), wear)
     };
 }
 
-fn golem_eyes(time: Res<Time>, golems: Query<&Golem>, mut eyes: Query<(&GolemEye, &mut Sprite)>) {
+fn enemy_eyes(time: Res<Time>, enemies: Query<&Enemy>, mut eyes: Query<(&EnemyEye, &mut Sprite)>) {
     let t = time.elapsed_secs();
     for (eye, mut s) in &mut eyes {
-        let Ok(g) = golems.get(eye.0) else { continue };
-        s.color = match g.state {
-            GolemState::Windup => Color::srgb(6.0 + 2.0 * (t * 30.0).sin(), 1.2, 0.3),
-            GolemState::Chase if g.target.is_some() => Color::srgb(3.0, 0.4, 1.8),
-            GolemState::Chase => Color::srgb(3.0, 0.8, 0.2),
-            _ => Color::srgb(1.2, 0.4, 0.15),
+        let Ok(g) = enemies.get(eye.0) else { continue };
+        s.color = match (g.kind, g.state) {
+            // A lit fuse blinks fast.
+            (EnemyKind::VolatileSapper, EnemyState::Windup) => {
+                if (t * 24.0).sin() > 0.0 {
+                    hdr(pal::SPARK, tier::FLASH)
+                } else {
+                    hdr(pal::CRIT, 0.6)
+                }
+            }
+            // Wind-up telegraph: flickering flash tier.
+            (_, EnemyState::Windup) => hdr(pal::CRIT, tier::FLASH + 0.5 * (t * 30.0).sin()),
+            (_, EnemyState::Chase) if g.target.is_some() => hdr(pal::RESONANCE, tier::ACTIVE),
+            (EnemyKind::ShieldWarden, _) => hdr(pal::AETHER, tier::IDLE),
+            (EnemyKind::ResonanceStalker, _) => hdr(pal::RESONANCE, tier::ACTIVE),
+            (EnemyKind::SwarmMite, _) => hdr(pal::CRIT, tier::ACTIVE),
+            (_, EnemyState::Chase) => hdr(pal::THERMAL, tier::ACTIVE),
+            _ => hdr(pal::THERMAL, tier::IDLE),
         };
+    }
+}
+
+/// Keep each Warden's shield on its facing side: offset toward the facing as
+/// seen on screen, in front of the body when it faces the viewer, and
+/// foreshortened when seen edge-on.
+fn warden_shields(
+    basis: Res<ViewBasis>,
+    enemies: Query<&Enemy>,
+    mut shields: Query<(&WardenShield, &mut Transform)>,
+) {
+    for (ws, mut tf) in &mut shields {
+        let Ok(e) = enemies.get(ws.0) else { continue };
+        let screen = basis.world_to_screen(e.facing).normalize_or(Vec2::NEG_Y);
+        // Shield bash: draw it in during the wind-up, shove it out on the
+        // strike (the first 0.35 s of recovery), then settle.
+        let cooldown = e.kind.spec().cooldown;
+        let (reach, grow) = match e.state {
+            EnemyState::Windup => (0.75, 0.96),
+            EnemyState::Recover => {
+                let k = ((e.timer - (cooldown - 0.35)) / 0.35).clamp(0.0, 1.0);
+                (1.0 + 0.7 * k, 1.0 + 0.12 * k)
+            }
+            _ => (1.0, 1.0),
+        };
+        tf.translation.x = screen.x * m(1.4) * reach;
+        tf.translation.y = m(2.8) + screen.y * m(0.5) * reach;
+        tf.translation.z = if screen.y < 0.0 { 0.02 } else { -0.02 };
+        tf.scale.x = (0.35 + 0.65 * screen.y.abs()) * grow;
+        tf.scale.y = grow;
     }
 }
 
@@ -1507,15 +890,17 @@ fn extractor_lamps(
         };
         let pulse = 1.0 - x.timer.fraction();
         s.color = if tool.shots.is_empty() {
+            // Unwired: blink a warning.
             if (t * 3.0).sin() > 0.0 {
-                Color::srgb(2.5, 0.3, 0.2)
+                hdr(pal::CRIT, tier::ACTIVE)
             } else {
-                Color::srgb(0.3, 0.05, 0.05)
+                hdr(pal::CRIT, 0.3)
             }
         } else if frame.lockout > 0.0 {
-            Color::srgb(0.8, 1.2, 1.8)
+            hdr(pal::KINETIC, tier::IDLE)
         } else {
-            Color::srgb(0.4 + 2.0 * pulse, 1.4 + 1.0 * pulse, 0.4)
+            // Charging toward the next cycle: idle -> active.
+            hdr(Color::srgb(0.45, 1.0, 0.5), tier::IDLE + (tier::ACTIVE - tier::IDLE) * pulse)
         };
     }
 }

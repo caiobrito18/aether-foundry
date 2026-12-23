@@ -1,3 +1,7 @@
+# The mobile library (Android/iOS) shares this package's game code.
+[workspace]
+members = ["mobile"]
+
 [package]
 name = "aether-foundry"
 version = "0.2.0"
@@ -30,6 +34,8 @@ bevy = { version = "0.20.1", default-features = false, features = [
     "zstd_rust", # decompressor the tonemapping LUT needs
 ] }
 avian2d = "0.8.0"
+# Screen-reader labels on menu buttons (same version bevy_a11y uses).
+accesskit = { version = "0.24", default-features = false }
 
 # Same winit Bevy uses (Cargo unifies to one copy); loads the window/taskbar
 # icon from the exe's embedded resource on Windows.

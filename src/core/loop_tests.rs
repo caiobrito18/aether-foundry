@@ -240,9 +240,19 @@ fn whole_loop_economy_is_reachable() {
             "{item:?}"
         );
     }
+    // Every resource any recipe asks for drops from some node (nothing is unobtainable).
+    let obtainable = [
+        NodeKind::LooseBranch,
+        NodeKind::TimberTree,
+        NodeKind::IronVein,
+        NodeKind::AetherCrystal,
+    ]
+    .iter()
+    .flat_map(|k| [k.yield_spec().pure, k.yield_spec().slag])
+    .collect::<Vec<_>>();
     assert!(
         RECIPES
             .iter()
-            .all(|r| r.cost.iter().all(|(res, _)| matches!(res, Wood | Iron)))
+            .all(|r| r.cost.iter().all(|(res, _)| obtainable.contains(res)))
     );
 }

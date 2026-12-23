@@ -17,6 +17,7 @@ use std::collections::BTreeMap;
 
 use bevy::ecs::component::Component;
 
+use super::delivery::DeliverySpec;
 use super::force::ForceVector;
 use super::frame::FrameKind;
 
@@ -88,11 +89,19 @@ pub enum ModuleKind {
     KineticAmp,
     ChemOverclocker,
     RegulatorValve,
+    /// Adds an area blast on impact.
+    BlastCharge,
+    /// Hit jumps to the nearest other target.
+    ChainCoil,
+    /// Shots bounce off terrain and deflecting targets.
+    RicochetPlate,
+    /// Shot bursts into child projectiles on impact.
+    FragmentHead,
     MuzzleEmitter(MuzzleKind),
 }
 
 impl ModuleKind {
-    pub const ALL: [ModuleKind; 9] = [
+    pub const ALL: [ModuleKind; 13] = [
         ModuleKind::PowerCore,
         ModuleKind::Conduit,
         ModuleKind::TSplitter,
@@ -100,6 +109,10 @@ impl ModuleKind {
         ModuleKind::KineticAmp,
         ModuleKind::ChemOverclocker,
         ModuleKind::RegulatorValve,
+        ModuleKind::BlastCharge,
+        ModuleKind::ChainCoil,
+        ModuleKind::RicochetPlate,
+        ModuleKind::FragmentHead,
         ModuleKind::MuzzleEmitter(MuzzleKind::ArcWelder),
         ModuleKind::MuzzleEmitter(MuzzleKind::KineticLauncher),
     ];
@@ -113,6 +126,10 @@ impl ModuleKind {
             ModuleKind::KineticAmp => "Kinetic Amp",
             ModuleKind::ChemOverclocker => "Chem Overclocker",
             ModuleKind::RegulatorValve => "Regulator Valve",
+            ModuleKind::BlastCharge => "Blast Charge",
+            ModuleKind::ChainCoil => "Chain Coil",
+            ModuleKind::RicochetPlate => "Ricochet Plate",
+            ModuleKind::FragmentHead => "Fragment Head",
             ModuleKind::MuzzleEmitter(MuzzleKind::ArcWelder) => "Arc Welder",
             ModuleKind::MuzzleEmitter(MuzzleKind::KineticLauncher) => "Kinetic Launcher",
         }
@@ -128,6 +145,10 @@ impl ModuleKind {
             ModuleKind::KineticAmp => "KAMP",
             ModuleKind::ChemOverclocker => "CHEM",
             ModuleKind::RegulatorValve => "REGV",
+            ModuleKind::BlastCharge => "BLST",
+            ModuleKind::ChainCoil => "CHAN",
+            ModuleKind::RicochetPlate => "RICO",
+            ModuleKind::FragmentHead => "FRAG",
             ModuleKind::MuzzleEmitter(MuzzleKind::ArcWelder) => "WELD",
             ModuleKind::MuzzleEmitter(MuzzleKind::KineticLauncher) => "LNCH",
         }
@@ -161,6 +182,19 @@ pub const OVERCLOCK_PRESSURE: f32 = 2.5;
 pub const REGULATOR_CLAMP: f32 = 75.0;
 pub const REGULATOR_RELIEF: f32 = 15.0;
 pub const REGULATOR_MIN_PRESSURE: f32 = 2.0;
+
+// Delivery modules: each adds behaviour plus a flat pressure tax, so stacking
+// chain + split + blast on a regulated frame trips a lockout unless regulated.
+pub const BLAST_RADIUS_ADD_M: f32 = 2.5;
+pub const BLAST_FALLOFF: f32 = 0.5;
+pub const BLAST_PRESSURE: f32 = 6.0;
+pub const CHAIN_RANGE_M: f32 = 8.0;
+pub const CHAIN_PRESSURE: f32 = 5.0;
+pub const RICOCHET_ADD: u8 = 2;
+pub const RICOCHET_PRESSURE: f32 = 3.0;
+pub const FRAGMENT_ADD: u8 = 3;
+pub const FRAGMENT_SPREAD_RAD: f32 = 0.9;
+pub const FRAGMENT_PRESSURE: f32 = 7.0;
 
 /// A frame's internal grid. Its dimensions come from the frame archetype.
 #[derive(Component, Clone, Debug, PartialEq)]
@@ -244,6 +278,8 @@ pub struct CompiledShot {
     pub force: ForceVector,
     pub pressure: f32,
     pub cell: (i32, i32),
+    /// Spatial behaviour baked at compile time (AoE, chain, ricochet, split).
+    pub delivery: DeliverySpec,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -310,6 +346,7 @@ struct Packet {
     force: ForceVector,
     pressure: f32,
     hops: u32,
+    delivery: DeliverySpec,
 }
 
 /// Compile a grid into its flat firing profile.
@@ -326,6 +363,7 @@ pub fn evaluate_grid(grid: &ChassisGrid) -> CompiledTool {
             force: CORE_FORCE,
             pressure: CORE_PRESSURE,
             hops: 0,
+            delivery: DeliverySpec::default(),
         })
         .collect();
 
@@ -356,6 +394,7 @@ pub fn evaluate_grid(grid: &ChassisGrid) -> CompiledTool {
                     acc.force += moved.force;
                     acc.pressure += moved.pressure;
                     acc.hops = acc.hops.max(moved.hops);
+                    acc.delivery = acc.delivery.merge(moved.delivery);
                     if !out.convergences.contains(&to) {
                         out.convergences.push(to);
                     }
@@ -427,11 +466,45 @@ pub fn evaluate_grid(grid: &ChassisGrid) -> CompiledTool {
                     p.dir = module.facing;
                     live.push(p);
                 }
+                ModuleKind::BlastCharge => {
+                    p.delivery.blast_radius += BLAST_RADIUS_ADD_M;
+                    p.delivery.aoe_falloff = BLAST_FALLOFF;
+                    p.delivery = p.delivery.clamped();
+                    p.pressure += BLAST_PRESSURE;
+                    p.dir = module.facing;
+                    live.push(p);
+                }
+                ModuleKind::ChainCoil => {
+                    p.delivery.chains = p.delivery.chains.saturating_add(1);
+                    p.delivery.chain_range = p.delivery.chain_range.max(CHAIN_RANGE_M);
+                    p.delivery = p.delivery.clamped();
+                    p.pressure += CHAIN_PRESSURE;
+                    p.dir = module.facing;
+                    live.push(p);
+                }
+                ModuleKind::RicochetPlate => {
+                    p.delivery.ricochets = p.delivery.ricochets.saturating_add(RICOCHET_ADD);
+                    p.delivery = p.delivery.clamped();
+                    p.pressure += RICOCHET_PRESSURE;
+                    p.dir = module.facing;
+                    live.push(p);
+                }
+                ModuleKind::FragmentHead => {
+                    p.delivery.split_on_impact =
+                        p.delivery.split_on_impact.saturating_add(FRAGMENT_ADD);
+                    p.delivery.split_angle_rad =
+                        p.delivery.split_angle_rad.max(FRAGMENT_SPREAD_RAD);
+                    p.delivery = p.delivery.clamped();
+                    p.pressure += FRAGMENT_PRESSURE;
+                    p.dir = module.facing;
+                    live.push(p);
+                }
                 ModuleKind::MuzzleEmitter(muzzle) => out.shots.push(CompiledShot {
                     muzzle,
                     force: p.force,
                     pressure: p.pressure,
                     cell: p.pos,
+                    delivery: p.delivery,
                 }),
             }
         }
@@ -635,6 +708,84 @@ mod tests {
         assert_eq!(t.shots[1].muzzle, MuzzleKind::KineticLauncher);
         assert_eq!(t.shots[0].force, CORE_FORCE * SPLIT_FORCE);
         assert!(approx(t.shots[0].pressure, 14.0));
+    }
+
+    #[test]
+    fn delivery_modules_bake_onto_the_shot_and_tax_pressure() {
+        let g = ChassisGrid::new(FrameKind::Volatile)
+            .with(0, 0, ModuleKind::PowerCore, East)
+            .with(1, 0, ModuleKind::BlastCharge, East)
+            .with(2, 0, ModuleKind::ChainCoil, East)
+            .with(3, 0, ModuleKind::RicochetPlate, South)
+            .with(3, 1, ModuleKind::FragmentHead, South)
+            .with(3, 2, LNCH, South);
+        let t = evaluate_grid(&g);
+        let d = t.shots[0].delivery;
+        assert_eq!(d.blast_radius, BLAST_RADIUS_ADD_M);
+        assert_eq!(
+            (d.chains, d.ricochets, d.split_on_impact, d.generation),
+            (1, RICOCHET_ADD, FRAGMENT_ADD, 0)
+        );
+        assert_eq!(d.chain_range, CHAIN_RANGE_M);
+        assert!(approx(
+            t.shots[0].pressure,
+            CORE_PRESSURE + BLAST_PRESSURE + CHAIN_PRESSURE + RICOCHET_PRESSURE + FRAGMENT_PRESSURE
+        ));
+        // Force is untouched by delivery modules.
+        assert_eq!(t.shots[0].force, CORE_FORCE);
+    }
+
+    #[test]
+    fn chain_split_blast_bomb_locks_out_a_regulated_frame_unless_regulated() {
+        let bomb = reg()
+            .with(0, 0, ModuleKind::PowerCore, East)
+            .with(1, 0, ModuleKind::ChainCoil, East)
+            .with(2, 0, ModuleKind::FragmentHead, South)
+            .with(2, 1, ModuleKind::BlastCharge, West)
+            .with(1, 1, ModuleKind::KineticAmp, West)
+            .with(0, 1, WELD, West);
+        let t = evaluate_grid(&bomb);
+        assert!(
+            t.net_chassis_damage > 0.0,
+            "unregulated bomb must risk lockout: {}",
+            t.net_chassis_damage
+        );
+        let tamed = bomb
+            .clone()
+            .with(0, 1, ModuleKind::RegulatorValve, South)
+            .with(0, 2, WELD, South);
+        let r = evaluate_grid(&tamed);
+        assert_eq!(r.net_chassis_damage, 0.0);
+        assert!(
+            !r.shots[0].delivery.is_plain(),
+            "regulator keeps delivery behaviour"
+        );
+    }
+
+    #[test]
+    fn splitter_copies_delivery_and_convergence_merges_it() {
+        // Two cores, each through a ChainCoil, converge into one shot: chains sum.
+        let g = reg()
+            .with(0, 0, ModuleKind::PowerCore, East)
+            .with(1, 0, ModuleKind::ChainCoil, South)
+            .with(2, 0, ModuleKind::PowerCore, West)
+            .with(1, 1, LNCH, South);
+        let t = evaluate_grid(&g);
+        // Both packets enter (1,0) from opposite sides, get the coil, then merge in (1,1).
+        assert_eq!(t.convergences, vec![(1, 1)]);
+        assert_eq!(t.shots[0].delivery.chains, 2);
+        let split = reg()
+            .with(0, 1, ModuleKind::PowerCore, East)
+            .with(1, 1, ModuleKind::BlastCharge, East)
+            .with(2, 1, ModuleKind::TSplitter, East)
+            .with(2, 0, LNCH, North)
+            .with(2, 2, LNCH, South);
+        let ts = evaluate_grid(&split);
+        assert!(
+            ts.shots
+                .iter()
+                .all(|s| s.delivery.blast_radius == BLAST_RADIUS_ADD_M)
+        );
     }
 
     #[test]
